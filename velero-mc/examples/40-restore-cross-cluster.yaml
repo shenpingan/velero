@@ -1,0 +1,31 @@
+# Cross-cluster restore: restore prod-a's backup into another sub cluster (prod-b).
+#
+# By default a restore reads from the target cluster's own directory
+# (<prefix>/clusters/prod-b/...). The mc.velero.io/storage-prefix annotation
+# tells the controller to read the backup from prod-a's directory instead.
+#
+# The target ManagedCluster "prod-b" must exist (with its own kubeconfig Secret).
+apiVersion: mc.velero.io/v1alpha1
+kind: ManagedCluster
+metadata:
+  name: prod-b
+  namespace: velero
+spec:
+  kubeconfigSecretRef:
+    name: kubeconfig-prod-b
+    key: kubeconfig
+  storageLocation: s3-main
+---
+apiVersion: velero.io/v1
+kind: Restore
+metadata:
+  name: prod-b-restore-from-prod-a
+  namespace: velero
+  annotations:
+    mc.velero.io/cluster: prod-b
+    # Read the backup from prod-a's directory.
+    mc.velero.io/storage-prefix: clusters/prod-a
+spec:
+  backupName: prod-a-daily-20261220
+  namespaceMapping:
+    app: app

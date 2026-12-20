@@ -1,0 +1,20 @@
+# Restore backup "prod-a-daily-20261220" into sub cluster "prod-a".
+apiVersion: velero.io/v1
+kind: Restore
+metadata:
+  name: prod-a-restore-20261220
+  namespace: velero
+  annotations:
+    mc.velero.io/cluster: prod-a
+spec:
+  backupName: prod-a-daily-20261220
+  # none (default): keep existing objects; update: replace existing objects.
+  existingResourcePolicy: none
+  # Rename namespaces while restoring:
+  # namespaceMapping:
+  #   app: app-restored
+  # Restore only part of the backup:
+  # includedNamespaces: ["app"]
+  # excludedResources: ["services"]
+  #
+  # PVC/PV objects are never restored, even if the archive contains them.

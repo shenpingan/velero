@@ -1,0 +1,53 @@
+# S3 credentials and BackupStorageLocation for velero-mc.
+# The credential format is the standard Velero/AWS INI file (key "cloud").
+apiVersion: v1
+kind: Secret
+metadata:
+  name: s3-credentials
+  namespace: velero
+type: Opaque
+stringData:
+  cloud: |
+    [default]
+    aws_access_key_id = <ACCESS_KEY_ID>
+    aws_secret_access_key = <SECRET_ACCESS_KEY>
+---
+apiVersion: velero.io/v1
+kind: BackupStorageLocation
+metadata:
+  name: s3-main
+  namespace: velero
+spec:
+  provider: aws
+  objectStorage:
+    bucket: k8s-backups
+    # Base directory in the bucket. Each cluster gets its own sub-directory
+    # (see ManagedCluster.spec.storagePrefix, default "clusters/<cluster>").
+    prefix: velero
+  credential:
+    name: s3-credentials
+    key: cloud
+  config:
+    region: us-east-1
+    # For MinIO / Ceph RGW / other S3 compatible storage, uncomment:
+    # s3Url: http://minio.velero.svc:9000
+    # s3ForcePathStyle: "true"
+    # For AWS S3 itself, leave s3Url unset.
+---
+# Alternative: a dedicated BSL per cluster. Backups can select it with
+# spec.storageLocation (or ManagedCluster.spec.storageLocation).
+apiVersion: velero.io/v1
+kind: BackupStorageLocation
+metadata:
+  name: s3-prod-a
+  namespace: velero
+spec:
+  provider: aws
+  objectStorage:
+    bucket: k8s-backups
+    prefix: clusters/prod-a
+  credential:
+    name: s3-credentials
+    key: cloud
+  config:
+    region: us-east-1

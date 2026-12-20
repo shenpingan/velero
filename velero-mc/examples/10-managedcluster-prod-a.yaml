@@ -1,0 +1,29 @@
+# Register the sub cluster "prod-a" on the master cluster.
+# The kubeconfig Secret must be in the same namespace as velero-mc (velero).
+#
+# Create the Secret from a file:
+#   kubectl -n velero create secret generic kubeconfig-prod-a \
+#     --from-file=kubeconfig=/path/to/prod-a.kubeconfig
+#
+# The kubeconfig identity should be able to list/watch all resources and
+# create/update resources during restores (typically cluster-admin).
+apiVersion: mc.velero.io/v1alpha1
+kind: ManagedCluster
+metadata:
+  name: prod-a
+  namespace: velero
+spec:
+  kubeconfigSecretRef:
+    name: kubeconfig-prod-a
+    key: kubeconfig
+  # Default BackupStorageLocation for this cluster. If omitted, the BSL with
+  # spec.default=true is used.
+  storageLocation: s3-main
+  # Directory under the BSL prefix used for this cluster's backups/restores.
+  # Defaults to "clusters/<name>" (here: clusters/prod-a).
+  # storagePrefix: clusters/prod-a
+  # Extra resources to exclude besides the always-excluded PVC/PV.
+  # excludedResources:
+  # - horizontalpodautoscalers
+  # Pause this cluster to reject new backups/restores.
+  paused: false

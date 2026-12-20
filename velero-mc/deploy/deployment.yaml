@@ -1,0 +1,56 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: velero-mc
+  namespace: velero
+  labels:
+    app.kubernetes.io/name: velero-mc
+spec:
+  # Single replica: backups/restores are driven by workqueues without leader election.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: velero-mc
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: velero-mc
+    spec:
+      serviceAccountName: velero-mc
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: velero-mc
+        image: velero-mc:latest
+        imagePullPolicy: IfNotPresent
+        args:
+        - --namespace=velero
+        - --workers=2
+        - --cluster-check-interval=60s
+        - --log-level=info
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
+        volumeMounts:
+        # Backup archives are staged in /tmp before being uploaded to S3.
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: tmp
+        emptyDir: {}

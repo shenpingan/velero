@@ -1,0 +1,124 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: managedclusters.mc.velero.io
+spec:
+  group: mc.velero.io
+  names:
+    kind: ManagedCluster
+    listKind: ManagedClusterList
+    plural: managedclusters
+    shortNames:
+    - mc
+    - mcs
+    singular: managedcluster
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.serverVersion
+      name: Version
+      type: string
+    - jsonPath: .spec.storageLocation
+      name: StorageLocation
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: ManagedCluster registers a sub cluster that velero-mc backs up
+          and restores through its kubeconfig.
+        properties:
+          apiVersion:
+            type: string
+          kind:
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: ManagedClusterSpec defines the desired state of a ManagedCluster.
+            properties:
+              excludedResources:
+                description: Additional resources excluded from backups of and restores
+                  into this cluster. PVC/PV are always excluded and cannot be
+                  re-enabled.
+                items:
+                  type: string
+                type: array
+              kubeconfigSecretRef:
+                description: Secret (in the controller namespace) holding the
+                  kubeconfig of the sub cluster.
+                properties:
+                  key:
+                    default: kubeconfig
+                    type: string
+                  name:
+                    type: string
+                required:
+                - name
+                type: object
+              paused:
+                default: false
+                description: Paused stops the controller from backing up or restoring this cluster.
+                type: boolean
+              storageLocation:
+                description: Name of the Velero BackupStorageLocation used by default
+                  for this cluster.
+                type: string
+              storagePrefix:
+                description: Directory relative to the BSL prefix for this cluster.
+                  Defaults to "clusters/<name>".
+                type: string
+            required:
+            - kubeconfigSecretRef
+            type: object
+          status:
+            description: ManagedClusterStatus defines the observed state of a ManagedCluster.
+            properties:
+              conditions:
+                items:
+                  properties:
+                    lastTransitionTime:
+                      format: date-time
+                      type: string
+                    message:
+                      type: string
+                    observedGeneration:
+                      format: int64
+                      type: integer
+                    reason:
+                      type: string
+                    status:
+                      type: string
+                    type:
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              lastCheckedTime:
+                format: date-time
+                type: string
+              message:
+                type: string
+              observedGeneration:
+                format: int64
+                type: integer
+              phase:
+                type: string
+              serverVersion:
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

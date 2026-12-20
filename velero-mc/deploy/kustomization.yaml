@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- namespace.yaml
+- crds/mc.velero.io_managedclusters.yaml
+- crds/velero.io_backups.yaml
+- crds/velero.io_restores.yaml
+- crds/velero.io_backupstoragelocations.yaml
+- rbac.yaml
+- deployment.yaml

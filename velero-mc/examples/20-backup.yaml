@@ -1,0 +1,32 @@
+# Back up sub cluster "prod-a" (selected by the mc.velero.io/cluster annotation).
+# On the master cluster:
+#   kubectl -n velero apply -f velero-mc/examples/20-backup.yaml
+#   kubectl -n velero get backups.velero.io -w
+apiVersion: velero.io/v1
+kind: Backup
+metadata:
+  name: prod-a-daily-20261220
+  namespace: velero
+  annotations:
+    # Target sub cluster (ManagedCluster name).
+    mc.velero.io/cluster: prod-a
+    # Optional: override the cluster directory for this backup only.
+    # mc.velero.io/storage-prefix: clusters/prod-a
+    # Optional: override the BackupStorageLocation for this backup only.
+    # mc.velero.io/storage-location: s3-prod-a
+spec:
+  # Optional: select a different BSL than the ManagedCluster default.
+  # storageLocation: s3-prod-a
+  # Optional retention (default 720h = 30 days).
+  ttl: 168h0m0s
+  # Optional filters (same semantics as Velero Backup):
+  # includedNamespaces: ["default", "app"]
+  # excludedNamespaces: ["kube-system"]
+  # excludedResources: ["horizontalpodautoscalers"]
+  # labelSelector:
+  #   matchLabels:
+  #     app: web
+  #
+  # Note: persistentvolumeclaims / persistentvolumes (and other default
+  # exclusions such as events, nodes, Velero internal resources) are always
+  # excluded, even if listed here.
