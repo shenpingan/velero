@@ -15,7 +15,7 @@
 | --- | --- |
 | master 通过 kubeconfig 管理 sub cluster 的备份/恢复 | master 上创建 `ManagedCluster`，通过 `spec.kubeconfigSecretRef` 引用保存 kubeconfig 的 Secret；控制器用 client-go `discovery` + `dynamic` 直连 sub cluster 执行备份/恢复（`pkg/multicluster/cluster`） |
 | 不备份/恢复 sub cluster 的 PVC/PV | 三层强制：① 备份时 `persistentvolumeclaims` / `persistentvolumes` 硬编码排除，优先级高于 `includedResources`；② 默认排除 `volumesnapshots` 等关联资源；③ 恢复时 `PVC/PV` 永远跳过，即使归档（如上游 Velero 生成的归档）里包含它们也不会创建 |
-| master 上可以存到 S3 | 复用 Velero `BackupStorageLocation`（`provider: aws`）描述 bucket、prefix、region、`s3Url`、凭证 Secret；控制器内置基于 minio-go 的 S3 客户端，兼容 AWS S3、MinIO、Ceph RGW 等 |
+| master 上可以存到 S3 | 复用 Velero `BackupStorageLocation`（`provider: aws`）描述 bucket、prefix、region、`s3Url`、凭证 Secret；控制器内置基于 minio-go 的 S3 客户端，兼容 AWS S3、MinIO、Ceph RGW 等。**多个 `ManagedCluster` 可以共用同一个 BSL（同一个 S3 bucket/凭证）**，各自通过 `ManagedCluster.spec.storagePrefix`（前缀配置）分目录存放 |
 | 不同集群用不同目录，通过 velero backups 配置 | 有效目录 = `<BSL prefix>/<clusterPrefix>`，默认 `clusterPrefix = clusters/<ManagedCluster 名称>`，可在 `ManagedCluster.spec.storagePrefix` 或 Backup/Restore 注解 `mc.velero.io/storage-prefix` 覆盖；Backup 可通过 `spec.storageLocation`（或注解）选择任意 BSL。不同集群即使共用一个 BSL，也会落在不同目录 |
 | 备份/恢复 API 兼容 Velero | 直接复用 `velero.io/v1` 的 `Backup` / `Restore` / `BackupStorageLocation` 类型与上游 CRD；用 `mc.velero.io/cluster` 注解指定目标子集群 |
 | 支持多个子集群，且可共用同一份 kubeconfig | **子集群数量没有硬编码上限**：每个子集群对应一个 `ManagedCluster` 对象，可注册任意多个；多个 `ManagedCluster` 可以引用同一个 kubeconfig Secret 的**同一个 key**，通过 `spec.kubeconfigContext` 选择 kubeconfig 中不同的 context（省略则使用 `current-context`）。每个子集群默认写入独立目录，互不影响。配置方式见 [4.4](#44-注册-sub-cluster) |
@@ -238,13 +238,21 @@ kubectl -n velero describe restore.velero.io prod-a-restore-20261220
 
 ## 5. 目录布局与配置规则
 
+> **FAQ：多个 ManagedCluster 可以共用一个 S3 吗？前缀配置在哪？**
+>
+> - **可以共用一个 S3，甚至共用一个 `BackupStorageLocation`。** S3 连接信息（bucket、endpoint、region、凭证、基础目录）配置在 Velero 的 `BackupStorageLocation`（BSL）上；多个 `ManagedCluster` 只要 `spec.storageLocation` 指向同一个 BSL（如 `s3-main`），就共用同一个 bucket，且凭证只需维护一份。
+> - **前缀配置是 `ManagedCluster.spec.storagePrefix`**：它是相对 BSL `spec.objectStorage.prefix` 的目录，默认 `clusters/<ManagedCluster 名称>`。BSL 的 `objectStorage.prefix` 是所有集群共用的**基础前缀**，`ManagedCluster.spec.storagePrefix` 是该集群自己的**目录前缀**，两者拼接成有效前缀：`有效前缀 = <BSL prefix>/<storagePrefix>`。即使不写 `storagePrefix`，默认的 `clusters/<集群名>` 也会保证共用同一 BSL 的集群互不覆盖。
+> - **为什么 `ManagedCluster` 里没有 bucket / endpoint / accessKey / prefix 等 S3 字段？** 因为 bucket、endpoint、凭证等属于 Velero `BackupStorageLocation` 的职责（原生 Velero API，可被所有子集群复用，也兼容 `velero backup` 的 `spec.storageLocation` 选择）；`ManagedCluster` 只声明“用哪个 BSL（`storageLocation`）+ 用哪个目录前缀（`storagePrefix`）”，无需在每个子集群上重复配置 S3 连接和密钥。若某个集群确实需要独立 bucket 或独立凭证，可为它单独创建 BSL，并把该集群的 `storageLocation` 指向新 BSL。
+> - 例：BSL `s3-main`（`bucket: k8s-backups`, `prefix: velero`）+ `ManagedCluster prod-a`（`storageLocation: s3-main`, `storagePrefix: clusters/prod-a`）→ `s3://k8s-backups/velero/clusters/prod-a/backups/<name>/...`；`prod-b`（`storagePrefix: clusters/prod-b`）→ `s3://k8s-backups/velero/clusters/prod-b/backups/<name>/...`。二者共用同一个 BSL/S3，目录互不干扰。
+
 ### 5.1 有效前缀计算
 
 ```text
 effectivePrefix = <bsl.spec.objectStorage.prefix> / <clusterPrefix>
 ```
 
-- `clusterPrefix` 优先级：`Backup/Restore` 注解 `mc.velero.io/storage-prefix` > `ManagedCluster.spec.storagePrefix` > 默认 `clusters/<ManagedCluster 名称>`。
+- `clusterPrefix` 前缀配置优先级：`Backup/Restore` 注解 `mc.velero.io/storage-prefix` > `ManagedCluster.spec.storagePrefix` > 默认 `clusters/<ManagedCluster 名称>`。
+- `bsl.spec.objectStorage.prefix` 为所有共用该 BSL 的集群提供公共基础前缀；`ManagedCluster.spec.storagePrefix` 为每个集群提供独立目录前缀。
 - 若 BSL 的 `prefix` 本身已经指向该集群目录（等于 `clusterPrefix` 或以 `/<clusterPrefix>` 结尾），不会重复拼接（适用于“每集群一个专用 BSL”）。
 - 前缀必须为相对路径，禁止绝对路径、反斜杠、`.`、`..` 段。
 
@@ -257,7 +265,7 @@ effectivePrefix = <bsl.spec.objectStorage.prefix> / <clusterPrefix>
 
 | 场景 | 配置 | 落盘路径（bucket `k8s-backups`） |
 | --- | --- | --- |
-| 多集群共用一个 BSL（推荐） | BSL `s3-main`: `prefix: velero`；`ManagedCluster prod-a/prod-b` 不填 `storagePrefix` | `velero/clusters/prod-a/backups/<name>/...`、`velero/clusters/prod-b/backups/<name>/...` |
+| 多集群共用一个 BSL / 同一个 S3（推荐） | BSL `s3-main`: `prefix: velero`；`ManagedCluster prod-a/prod-b` 都设 `storageLocation: s3-main`，`storagePrefix` 分别设为 `clusters/prod-a` / `clusters/prod-b`（不填时也是这两个默认值） | `velero/clusters/prod-a/backups/<name>/...`、`velero/clusters/prod-b/backups/<name>/...` |
 | 修改集群默认目录 | `ManagedCluster prod-a.spec.storagePrefix: teams/payments` | `velero/teams/payments/backups/<name>/...` |
 | 单个 Backup 临时改目录/换 BSL | Backup 注解 `mc.velero.io/storage-prefix: teams/payments/adhoc`，或 `spec.storageLocation: s3-prod-a` | 由所选 BSL prefix + 覆盖目录决定 |
 | 每集群一个专用 BSL | BSL `s3-prod-a`: `prefix: clusters/prod-a`；`ManagedCluster.spec.storageLocation: s3-prod-a` | `clusters/prod-a/backups/<name>/...`（自动去重，不会出现两层 `clusters/prod-a`） |
@@ -284,10 +292,12 @@ effectivePrefix = <bsl.spec.objectStorage.prefix> / <clusterPrefix>
 | `spec.kubeconfigSecretRef.key` | 否 | Secret 中的 key，默认 `kubeconfig` |
 | `spec.kubeconfigContext` | 否 | 从 Secret 的 kubeconfig 中选择 context（多个子集群共用同一份 kubeconfig 时使用）；为空时使用 kubeconfig 的 `current-context` |
 | `spec.storageLocation` | 否 | 该集群默认使用的 `BackupStorageLocation` 名称；为空时使用默认 BSL |
-| `spec.storagePrefix` | 否 | 集群目录（相对 BSL prefix），默认 `clusters/<name>` |
+| `spec.storagePrefix` | 否 | **集群前缀配置**：该子集群相对 BSL `spec.objectStorage.prefix` 的目录，默认 `clusters/<name>`；多个 `ManagedCluster` 共用同一 BSL 时用它对目录进行隔离 |
 | `spec.excludedResources` | 否 | 该集群额外排除的资源（对备份和恢复同时生效）；不能用来重新包含 PVC/PV |
 | `spec.paused` | 否 | `true` 时拒绝新的备份/恢复并标记 `Paused` |
 | `status.phase` | - | `Ready` / `Unreachable` / `Paused` |
+
+> `ManagedCluster` 不包含 bucket / endpoint / 凭证等 S3 连接字段：这些统一配置在 Velero `BackupStorageLocation` 上，多个 `ManagedCluster` 通过 `spec.storageLocation` 复用同一个 BSL（同一个 S3 bucket），通过 `spec.storagePrefix` 区分目录。
 | `status.serverVersion` | - | 子集群 Kubernetes GitVersion |
 | `status.message` / `status.conditions` / `status.lastCheckedTime` | - | 连通性检查详情 |
 
@@ -378,7 +388,7 @@ make -C velero-mc run-local KUBECONFIG=~/.kube/config
 | `pkg/multicluster/storage` | 前缀校验/防路径穿越、集群目录与对象键布局、AWS INI 凭证解析、BSL → S3 配置（AWS/MinIO/CA/环境变量）、基于 gofakes3 假 S3 服务的真实 Put/Get/Stat 往返与 NotFound 映射 |
 | `pkg/multicluster/backup` | 资源匹配器（include/exclude/shortName/group/Kind、PVC/PV 强制排除不可绕过）、label 选择器、归档路径、默认备份归档内容断言（PVC/PV/Event/排除标签不存在、managedFields 剥离、metadata/version）、命名空间+label 过滤、includeClusterResources 默认语义、集群级 `excludedResources`、list 失败降级为部分失败与错误日志 |
 | `pkg/multicluster/restore` | 归档解析（版本化路径去重、非法归档/版本拒绝）、PVC/PV 即使存在归档中也不恢复、通用字段清理、Service/SA/Pod/Job/RoleBinding/Webhook 修正、namespaceMapping（含 Namespace 对象重命名、自动建命名空间、subjects 重写）、existingResourcePolicy none/update（Service 保留 clusterIP）、资源/命名空间/label 过滤、CRD 等待 Established 超时 |
-| `pkg/multicluster/controller` | 端到端 backup(dir-a) → 内存 S3 → 跨集群 restore(dir-b，前缀覆盖)：状态、时间戳、过期时间、目录隔离、velero-backup.json、日志；**多个子集群（prod-a/prod-b/prod-c）共用同一份 kubeconfig Secret、按 `kubeconfigContext` 区分并各自备份到独立目录**；BSL 选择优先级与每集群目录/覆盖；各类校验失败（缺 ManagedCluster/paused/缺 BSL/缺 kubeconfig/无默认 BSL/context 不存在）；无注解 Backup 忽略；终态不重跑；Restore 校验失败；ManagedCluster 连接状态 Ready/Paused/Unreachable |
+| `pkg/multicluster/controller` | 端到端 backup(dir-a) → 内存 S3 → 跨集群 restore(dir-b，前缀覆盖)：状态、时间戳、过期时间、目录隔离、velero-backup.json、日志；**多个子集群（prod-a/prod-b/prod-c）共用同一份 kubeconfig Secret、按 `kubeconfigContext` 区分并各自备份到独立目录**；BSL 共用与 `storagePrefix` 自定义目录前缀；BSL 选择优先级与每集群目录/覆盖；各类校验失败（缺 ManagedCluster/paused/缺 BSL/缺 kubeconfig/无默认 BSL/context 不存在）；无注解 Backup 忽略；终态不重跑；Restore 校验失败；ManagedCluster 连接状态 Ready/Paused/Unreachable |
 
 目录结构：
 

@@ -76,8 +76,10 @@ spec:
                   for this cluster.
                 type: string
               storagePrefix:
-                description: Directory relative to the BSL prefix for this cluster.
-                  Defaults to "clusters/<name>".
+                description: Storage prefix (directory) of this cluster relative to
+                  the BackupStorageLocation objectStorage.prefix. Multiple clusters
+                  can share one BackupStorageLocation/S3 and are separated by this
+                  prefix. Defaults to "clusters/<name>".
                 type: string
             required:
             - kubeconfigSecretRef

@@ -21,8 +21,11 @@ spec:
   provider: aws
   objectStorage:
     bucket: k8s-backups
-    # Base directory in the bucket. Each cluster gets its own sub-directory
-    # (see ManagedCluster.spec.storagePrefix, default "clusters/<cluster>").
+    # Base prefix in the bucket, shared by all clusters using this BSL.
+    # One BSL (bucket + credentials + base prefix) can be shared by any number
+    # of ManagedClusters; each cluster gets its own directory from
+    # ManagedCluster.spec.storagePrefix (prefix config, default "clusters/<cluster>").
+    # Effective path: <prefix>/<storagePrefix>/backups/<backupName>/...
     prefix: velero
   credential:
     name: s3-credentials

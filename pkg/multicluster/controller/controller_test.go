@@ -723,8 +723,16 @@ func TestMultipleSubClustersSharedKubeconfig(t *testing.T) {
 	clusterNames := []string{"prod-a", "prod-b", "prod-c"}
 	sharedKubeconfig := []byte("shared-multi-context-kubeconfig")
 
-	// One kubeconfig Secret is shared by all ManagedClusters; each chooses a
-	// different context from it.
+	// All ManagedClusters share one kubeconfig Secret and one BackupStorageLocation
+	// (the same S3 bucket); each chooses a different context and directory prefix.
+	// prod-a/prod-b use the default prefix (clusters/<name>), prod-c sets a
+	// custom storagePrefix (teams/payments).
+	customPrefixes := map[string]string{"prod-c": "teams/payments"}
+	expectedPrefixes := map[string]string{
+		"prod-a": "velero/clusters/prod-a",
+		"prod-b": "velero/clusters/prod-b",
+		"prod-c": "velero/teams/payments",
+	}
 	remote := map[string]cluster.Client{}
 	masterObjs := []runtime.Object{bslObj("s3-main", "velero", false)}
 	for _, name := range clusterNames {
@@ -733,7 +741,7 @@ func TestMultipleSubClustersSharedKubeconfig(t *testing.T) {
 			testutil.Obj("v1", "ConfigMap", "default", "from-"+name, nil),
 		)
 		masterObjs = append(masterObjs,
-			clusterObjWithContext(name, "kubeconfig-shared", name, "s3-main", "", false),
+			clusterObjWithContext(name, "kubeconfig-shared", name, "s3-main", customPrefixes[name], false),
 			backupObj("backup-"+name, name, nil, nil),
 		)
 	}
@@ -763,7 +771,7 @@ func TestMultipleSubClustersSharedKubeconfig(t *testing.T) {
 	}
 
 	for _, name := range clusterNames {
-		prefix := "velero/clusters/" + name
+		prefix := expectedPrefixes[name]
 		entries := tarEntryNames(t, readStoreObject(t, ctx, store, storage.BackupTarballKey(prefix, "backup-"+name)))
 		own := "resources/configmaps/namespaces/default/from-" + name + ".json"
 		if !entries[own] {

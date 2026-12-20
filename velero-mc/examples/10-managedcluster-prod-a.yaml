@@ -23,9 +23,11 @@ spec:
   # Default BackupStorageLocation for this cluster. If omitted, the BSL with
   # spec.default=true is used.
   storageLocation: s3-main
-  # Directory under the BSL prefix used for this cluster's backups/restores.
-  # Defaults to "clusters/<name>" (here: clusters/prod-a).
-  # storagePrefix: clusters/prod-a
+  # 前缀配置：该集群在 BSL prefix 下的独立目录（相对路径）。
+  # 多个 ManagedCluster 可以共用同一个 storageLocation（同一个 S3/BSL），
+  # 通过 storagePrefix 分目录；省略时默认 clusters/<name>（此处即 clusters/prod-a）。
+  # 有效备份路径 = <BSL prefix>/<storagePrefix>/backups/<backupName>/...
+  storagePrefix: clusters/prod-a
   # Extra resources to exclude besides the always-excluded PVC/PV.
   # excludedResources:
   # - horizontalpodautoscalers
