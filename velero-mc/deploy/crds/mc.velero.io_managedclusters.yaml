@@ -49,9 +49,15 @@ spec:
                 items:
                   type: string
                 type: array
+              kubeconfigContext:
+                description: Context selected from the kubeconfig Secret. Allows
+                  multiple ManagedClusters to share one multi-context kubeconfig
+                  Secret. Defaults to the kubeconfig's current-context.
+                type: string
               kubeconfigSecretRef:
                 description: Secret (in the controller namespace) holding the
-                  kubeconfig of the sub cluster.
+                  kubeconfig of the sub cluster. Multiple ManagedClusters may
+                  reference the same Secret and key.
                 properties:
                   key:
                     default: kubeconfig

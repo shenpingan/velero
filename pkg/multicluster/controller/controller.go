@@ -49,8 +49,9 @@ type Options struct {
 	ResyncPeriod time.Duration
 }
 
-// RemoteClientFactory builds a sub cluster client from kubeconfig bytes.
-type RemoteClientFactory func(kubeconfig []byte) (cluster.Client, error)
+// RemoteClientFactory builds a sub cluster client from kubeconfig bytes and an
+// optional context name (empty means the kubeconfig's current-context).
+type RemoteClientFactory func(kubeconfig []byte, contextName string) (cluster.Client, error)
 
 // StoreFactory builds an ObjectStore from a BackupStorageLocation.
 type StoreFactory func(ctx context.Context, bsl *velerov1.BackupStorageLocation) (storage.ObjectStore, error)
@@ -168,8 +169,8 @@ func New(clientConfig *rest.Config, opts Options, logger *slog.Logger) (*Control
 	return c, nil
 }
 
-func defaultRemoteClientFactory(kubeconfig []byte) (cluster.Client, error) {
-	cfg, err := cluster.RESTConfig(kubeconfig)
+func defaultRemoteClientFactory(kubeconfig []byte, contextName string) (cluster.Client, error) {
+	cfg, err := cluster.RESTConfig(kubeconfig, contextName)
 	if err != nil {
 		return nil, err
 	}
@@ -385,8 +386,11 @@ func (c *Controller) getManagedClusterClient(ctx context.Context, mc *mcv1alpha1
 		}
 		return nil, fmt.Errorf("managed cluster %q: read kubeconfig secret %s/%s: %w", mc.Name, c.opts.Namespace, ref.Name, err)
 	}
-	client, err := c.remoteClientFactory(kubeconfig)
+	client, err := c.remoteClientFactory(kubeconfig, mc.Spec.KubeconfigContext)
 	if err != nil {
+		if mc.Spec.KubeconfigContext != "" {
+			return nil, fmt.Errorf("managed cluster %q: build client from secret %s/%s key %q context %q: %w", mc.Name, c.opts.Namespace, ref.Name, key, mc.Spec.KubeconfigContext, err)
+		}
 		return nil, fmt.Errorf("managed cluster %q: build client from secret %s/%s key %q: %w", mc.Name, c.opts.Namespace, ref.Name, key, err)
 	}
 	return client, nil

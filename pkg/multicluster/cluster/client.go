@@ -32,14 +32,30 @@ type remoteClient struct {
 }
 
 // RESTConfig turns kubeconfig bytes into a rest.Config suitable for a controller
-// talking to many sub clusters.
-func RESTConfig(kubeconfig []byte) (*rest.Config, error) {
+// talking to many sub clusters. contextName selects a context inside the
+// kubeconfig (enabling several clusters to share one multi-context kubeconfig);
+// an empty contextName uses the kubeconfig's current-context.
+func RESTConfig(kubeconfig []byte, contextName string) (*rest.Config, error) {
 	if len(kubeconfig) == 0 {
 		return nil, fmt.Errorf("kubeconfig is empty")
 	}
-	cfg, err := clientcmd.RESTConfigFromKubeConfig(kubeconfig)
+	rawConfig, err := clientcmd.Load(kubeconfig)
 	if err != nil {
 		return nil, fmt.Errorf("parse kubeconfig: %w", err)
+	}
+	if contextName == "" {
+		contextName = rawConfig.CurrentContext
+	}
+	if contextName == "" {
+		return nil, fmt.Errorf("kubeconfig has no current-context and no kubeconfigContext was specified")
+	}
+	if _, ok := rawConfig.Contexts[contextName]; !ok {
+		return nil, fmt.Errorf("context %q not found in kubeconfig", contextName)
+	}
+	clientConfig := clientcmd.NewDefaultClientConfig(*rawConfig, &clientcmd.ConfigOverrides{CurrentContext: contextName})
+	cfg, err := clientConfig.ClientConfig()
+	if err != nil {
+		return nil, fmt.Errorf("load kubeconfig context %q: %w", contextName, err)
 	}
 	cfg.QPS = 50
 	cfg.Burst = 100

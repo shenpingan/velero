@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"archive/tar"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -59,6 +60,12 @@ func clusterObj(name, secretName, storageLocation, storagePrefix string, paused 
 		"metadata":   map[string]interface{}{"name": name, "namespace": "velero"},
 		"spec":       spec,
 	}}
+}
+
+func clusterObjWithContext(name, secretName, contextName, storageLocation, storagePrefix string, paused bool) *unstructured.Unstructured {
+	u := clusterObj(name, secretName, storageLocation, storagePrefix, paused)
+	u.Object["spec"].(map[string]interface{})["kubeconfigContext"] = contextName
+	return u
 }
 
 func bslObj(name, prefix string, isDefault bool) *unstructured.Unstructured {
@@ -157,12 +164,16 @@ func newTestController(t *testing.T, masterObjs []runtime.Object, kubeObjs []run
 		kube:   fakeKube,
 		now:    fixedNow,
 	}
-	c.remoteClientFactory = func(kubeconfig []byte) (cluster.Client, error) {
-		client, ok := remoteClients[string(kubeconfig)]
-		if !ok {
-			return nil, fmt.Errorf("unexpected kubeconfig %q", string(kubeconfig))
+	c.remoteClientFactory = func(kubeconfig []byte, contextName string) (cluster.Client, error) {
+		if client, ok := remoteClients[string(kubeconfig)+"@"+contextName]; ok {
+			return client, nil
 		}
-		return client, nil
+		if contextName == "" {
+			if client, ok := remoteClients[string(kubeconfig)]; ok {
+				return client, nil
+			}
+		}
+		return nil, fmt.Errorf("unexpected kubeconfig %q context %q", string(kubeconfig), contextName)
 	}
 	c.storeFactory = func(ctx context.Context, bsl *velerov1.BackupStorageLocation) (storage.ObjectStore, error) {
 		if store == nil {
@@ -585,6 +596,7 @@ func TestReconcileCluster(t *testing.T) {
 		clusterObj("dir-a", "kubeconfig-a", "s3-main", "", false),
 		clusterObj("paused", "kubeconfig-a", "s3-main", "", true),
 		clusterObj("broken", "missing-secret", "s3-main", "", false),
+		clusterObjWithContext("badctx", "kubeconfig-a", "nope", "s3-main", "", false),
 	}, []runtime.Object{
 		masterSecret("kubeconfig-a", "kubeconfig", []byte("cluster-a")),
 	}, remote, storage.NewMemoryStore())
@@ -614,6 +626,14 @@ func TestReconcileCluster(t *testing.T) {
 	mc = getClusterTyped(t, c, "broken")
 	if mc.Status.Phase != mcv1alpha1.ClusterPhaseUnreachable || !strings.Contains(mc.Status.Message, "kubeconfig secret") {
 		t.Errorf("broken cluster status = %+v", mc.Status)
+	}
+
+	if _, err := c.reconcileCluster(ctx, "velero/badctx"); err != nil {
+		t.Fatal(err)
+	}
+	mc = getClusterTyped(t, c, "badctx")
+	if mc.Status.Phase != mcv1alpha1.ClusterPhaseUnreachable || !strings.Contains(mc.Status.Message, "nope") {
+		t.Errorf("bad context cluster status = %+v", mc.Status)
 	}
 
 	exists, err = c.reconcileCluster(ctx, "velero/does-not-exist")
@@ -673,5 +693,93 @@ func TestEnqueueFiltering(t *testing.T) {
 	c.enqueue(c.clusterQueue, mc, true)
 	if c.clusterQueue.Len() != 1 {
 		t.Errorf("managed cluster should be enqueued, len=%d", c.clusterQueue.Len())
+	}
+}
+
+func tarEntryNames(t *testing.T, data []byte) map[string]bool {
+	t.Helper()
+	zr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("open gzip archive: %v", err)
+	}
+	defer zr.Close()
+	tr := tar.NewReader(zr)
+	names := map[string]bool{}
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read tar archive: %v", err)
+		}
+		names[hdr.Name] = true
+	}
+	return names
+}
+
+func TestMultipleSubClustersSharedKubeconfig(t *testing.T) {
+	ctx := context.Background()
+	clusterNames := []string{"prod-a", "prod-b", "prod-c"}
+	sharedKubeconfig := []byte("shared-multi-context-kubeconfig")
+
+	// One kubeconfig Secret is shared by all ManagedClusters; each chooses a
+	// different context from it.
+	remote := map[string]cluster.Client{}
+	masterObjs := []runtime.Object{bslObj("s3-main", "velero", false)}
+	for _, name := range clusterNames {
+		remote["shared-multi-context-kubeconfig@"+name] = testutil.NewFakeCluster(
+			testutil.Obj("v1", "Namespace", "", "default", nil),
+			testutil.Obj("v1", "ConfigMap", "default", "from-"+name, nil),
+		)
+		masterObjs = append(masterObjs,
+			clusterObjWithContext(name, "kubeconfig-shared", name, "s3-main", "", false),
+			backupObj("backup-"+name, name, nil, nil),
+		)
+	}
+	kubeObjs := []runtime.Object{masterSecret("kubeconfig-shared", "kubeconfig", sharedKubeconfig)}
+	store := storage.NewMemoryStore()
+	c, _ := newTestController(t, masterObjs, kubeObjs, remote, store)
+
+	for _, name := range clusterNames {
+		exists, err := c.reconcileCluster(ctx, "velero/"+name)
+		if err != nil || !exists {
+			t.Fatalf("reconcileCluster(%s) = %v, %v", name, exists, err)
+		}
+		mc := getClusterTyped(t, c, name)
+		if mc.Status.Phase != mcv1alpha1.ClusterPhaseReady || mc.Status.ServerVersion != "v1.31.0-fake" {
+			t.Errorf("cluster %s status = %+v", name, mc.Status)
+		}
+	}
+
+	for _, name := range clusterNames {
+		if err := c.reconcileBackup(ctx, "velero/backup-"+name); err != nil {
+			t.Fatalf("reconcileBackup(backup-%s): %v", name, err)
+		}
+		b := getBackupTyped(t, c, "backup-"+name)
+		if b.Status.Phase != velerov1.BackupPhaseCompleted {
+			t.Fatalf("backup-%s phase = %q failure=%q validation=%v", name, b.Status.Phase, b.Status.FailureReason, b.Status.ValidationErrors)
+		}
+	}
+
+	for _, name := range clusterNames {
+		prefix := "velero/clusters/" + name
+		entries := tarEntryNames(t, readStoreObject(t, ctx, store, storage.BackupTarballKey(prefix, "backup-"+name)))
+		own := "resources/configmaps/namespaces/default/from-" + name + ".json"
+		if !entries[own] {
+			t.Errorf("backup of %s is missing its own configmap %s; entries=%v", name, own, entries)
+		}
+		for _, other := range clusterNames {
+			if other == name {
+				continue
+			}
+			foreign := "resources/configmaps/namespaces/default/from-" + other + ".json"
+			if entries[foreign] {
+				t.Errorf("backup of %s unexpectedly contains %s from cluster %s", name, foreign, other)
+			}
+		}
+		if _, err := store.Stat(ctx, storage.BackupMetadataKey(prefix, "backup-"+name)); err != nil {
+			t.Errorf("backup of %s not stored under its own directory %s: %v", name, prefix, err)
+		}
 	}
 }

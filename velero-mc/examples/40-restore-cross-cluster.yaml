@@ -1,21 +1,11 @@
-# Cross-cluster restore: restore prod-a's backup into another sub cluster (prod-b).
+# 跨集群恢复：把 prod-a 的备份恢复到另一个子集群 prod-b。
 #
-# By default a restore reads from the target cluster's own directory
-# (<prefix>/clusters/prod-b/...). The mc.velero.io/storage-prefix annotation
-# tells the controller to read the backup from prod-a's directory instead.
+# 前置条件：目标 ManagedCluster "prod-b" 已注册。可以：
+#   - 使用 06-shared-kubeconfig.yaml 一次注册 prod-a / prod-b（共用一份 kubeconfig），或
+#   - 参考 05/10 为 prod-b 单独创建 kubeconfig Secret 与 ManagedCluster。
 #
-# The target ManagedCluster "prod-b" must exist (with its own kubeconfig Secret).
-apiVersion: mc.velero.io/v1alpha1
-kind: ManagedCluster
-metadata:
-  name: prod-b
-  namespace: velero
-spec:
-  kubeconfigSecretRef:
-    name: kubeconfig-prod-b
-    key: kubeconfig
-  storageLocation: s3-main
----
+# 默认情况下 Restore 从目标集群自己的目录（<prefix>/clusters/prod-b/...）读取备份。
+# 注解 mc.velero.io/storage-prefix 指定从 prod-a 的目录读取备份。
 apiVersion: velero.io/v1
 kind: Restore
 metadata:

@@ -70,8 +70,15 @@ type ManagedCluster struct {
 // ManagedClusterSpec defines the desired state of a ManagedCluster.
 type ManagedClusterSpec struct {
 	// KubeconfigSecretRef points to a Secret in the controller namespace that
-	// contains the kubeconfig used to access the sub cluster.
+	// contains the kubeconfig used to access the sub cluster. Multiple
+	// ManagedClusters may reference the same Secret/key to share one kubeconfig.
 	KubeconfigSecretRef corev1.SecretKeySelector `json:"kubeconfigSecretRef"`
+
+	// KubeconfigContext selects a context from the kubeconfig referenced by
+	// KubeconfigSecretRef. It allows multiple sub clusters to share a single
+	// multi-context kubeconfig Secret. If empty, the kubeconfig's
+	// current-context is used.
+	KubeconfigContext string `json:"kubeconfigContext,omitempty"`
 
 	// StorageLocation is the name of a velero.io/v1 BackupStorageLocation in the
 	// controller namespace used for this cluster when a Backup does not select

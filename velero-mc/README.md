@@ -1,6 +1,6 @@
 # velero-mc — 基于 Velero 的多集群备份恢复控制器
 
-`velero-mc` 是在开源 Kubernetes 备份工具 **Velero** 基础上做的二次开发（代码已合入本 fork 的 `main`：Go 代码位于 Velero 主模块的 `cmd/velero-mc/` 与 `pkg/multicluster/`，部署与示例位于 `velero-mc/`，复用根目录 Velero 的 `go.mod`，不修改上游已有文件）：在 **master 集群** 部署一个控制器，通过保存在 Secret 中的 **kubeconfig** 管理多个 **sub cluster**（子集群）的备份与恢复；备份统一写入 **S3**，并按集群使用不同目录；子集群的 **PVC / PV 永远不备份、不恢复**。
+`velero-mc` 是在开源 Kubernetes 备份工具 **Velero** 基础上做的二次开发（代码已合入本 fork 的 `main`：Go 代码位于 Velero 主模块的 `cmd/velero-mc/` 与 `pkg/multicluster/`，部署与示例位于 `velero-mc/`，复用根目录 Velero 的 `go.mod`，不修改上游已有文件）：在 **master 集群** 部署一个控制器，通过保存在 Secret 中的 **kubeconfig** 管理任意多个 **sub cluster**（子集群，支持多个子集群共用同一份多 context kubeconfig）的备份与恢复；备份统一写入 **S3**，并按集群使用不同目录；子集群的 **PVC / PV 永远不备份、不恢复**。
 
 - 复用 Velero 的 API 类型与 CRD：`velero.io/v1` 的 `Backup`、`Restore`、`BackupStorageLocation`（`velero` CLI 的 YAML 写法可直接使用）
 - 复用 Velero 的备份存储布局与归档格式：`backups/<backup>/velero-backup.json`、`<backup>.tar.gz`、`<backup>-logs.gz`、`metadata/version`、`resources/<resource.group>/...`
@@ -18,6 +18,9 @@
 | master 上可以存到 S3 | 复用 Velero `BackupStorageLocation`（`provider: aws`）描述 bucket、prefix、region、`s3Url`、凭证 Secret；控制器内置基于 minio-go 的 S3 客户端，兼容 AWS S3、MinIO、Ceph RGW 等 |
 | 不同集群用不同目录，通过 velero backups 配置 | 有效目录 = `<BSL prefix>/<clusterPrefix>`，默认 `clusterPrefix = clusters/<ManagedCluster 名称>`，可在 `ManagedCluster.spec.storagePrefix` 或 Backup/Restore 注解 `mc.velero.io/storage-prefix` 覆盖；Backup 可通过 `spec.storageLocation`（或注解）选择任意 BSL。不同集群即使共用一个 BSL，也会落在不同目录 |
 | 备份/恢复 API 兼容 Velero | 直接复用 `velero.io/v1` 的 `Backup` / `Restore` / `BackupStorageLocation` 类型与上游 CRD；用 `mc.velero.io/cluster` 注解指定目标子集群 |
+| 支持多个子集群，且可共用同一份 kubeconfig | **子集群数量没有硬编码上限**：每个子集群对应一个 `ManagedCluster` 对象，可注册任意多个；多个 `ManagedCluster` 可以引用同一个 kubeconfig Secret 的**同一个 key**，通过 `spec.kubeconfigContext` 选择 kubeconfig 中不同的 context（省略则使用 `current-context`）。每个子集群默认写入独立目录，互不影响。配置方式见 [4.4](#44-注册-sub-cluster) |
+
+> **子集群数量与并发**：控制器不限制 `ManagedCluster` 数量（仅受 master API Server / 控制器内存等常规资源约束）。所有子集群的备份、恢复、连通性检查分别进入三个工作队列，由 `--workers`（默认 2）控制每类队列的并发 worker 数；子集群较多或需要同时备份多个集群时，调大 Deployment 的 `--workers` 即可。
 
 ---
 
@@ -132,6 +135,10 @@ aws_secret_access_key = yyy
 
 ### 4.4 注册 sub cluster
 
+每个子集群对应一个 `ManagedCluster` 对象，**注册数量没有上限**。kubeconfig 支持两种组织方式：
+
+**方式一：每个子集群使用独立的 kubeconfig Secret**
+
 ```bash
 # 在 master 集群创建保存子集群 kubeconfig 的 Secret（与控制器同命名空间）
 kubectl -n velero create secret generic kubeconfig-prod-a --from-file=kubeconfig=/path/to/prod-a.kubeconfig
@@ -142,7 +149,53 @@ kubectl -n velero get managedclusters
 # prod-a   Ready   v1.31.3   s3-main           10s
 ```
 
-`PHASE` 为 `Ready` 表示 kubeconfig 可用且子集群 API 可达；`Unreachable` 时 `status.message` 会给出具体原因。kubeconfig 需包含内嵌证书/token（若使用 exec 凭证插件，插件二进制需存在于控制器容器内）。
+**方式二：多个子集群共用同一份 kubeconfig（同一 Secret、同一 key）**
+
+一份 kubeconfig 里可以包含多个 `clusters` / `users` / `contexts`，所有 `ManagedCluster` 引用同一个 Secret 的同一个 key，用 `spec.kubeconfigContext` 选择各自的 context：
+
+```yaml
+apiVersion: mc.velero.io/v1alpha1
+kind: ManagedCluster
+metadata:
+  name: prod-a
+  namespace: velero
+spec:
+  kubeconfigSecretRef:
+    name: kubeconfig-shared   # 多个子集群共用同一个 Secret
+    key: kubeconfig
+  kubeconfigContext: prod-a    # 选择 kubeconfig 中的 context；留空则用 current-context
+  storageLocation: s3-main
+---
+apiVersion: mc.velero.io/v1alpha1
+kind: ManagedCluster
+metadata:
+  name: prod-b
+  namespace: velero
+spec:
+  kubeconfigSecretRef:
+    name: kubeconfig-shared
+    key: kubeconfig
+  kubeconfigContext: prod-b
+  storageLocation: s3-main
+```
+
+```bash
+# 导出一份包含 prod-a / prod-b 两个 cluster/context 的 kubeconfig
+kubectl -n velero create secret generic kubeconfig-shared --from-file=kubeconfig=/path/to/all-clusters.kubeconfig
+kubectl -n velero apply -f velero-mc/examples/06-shared-kubeconfig.yaml
+kubectl -n velero get managedclusters
+# NAME     PHASE   VERSION   STORAGELOCATION   AGE
+# prod-a   Ready   v1.31.3   s3-main           10s
+# prod-b   Ready   v1.32.1   s3-main           10s
+```
+
+- `spec.kubeconfigContext` 省略时使用 kubeconfig 的 `current-context`；若 context 在 kubeconfig 中不存在，该 `ManagedCluster` 会进入 `Unreachable`，`status.message` 会指出缺失的 context。
+- 增加更多子集群：在 kubeconfig 中再加一组 `cluster` / `user` / `context`，然后新增一个引用该 Secret 的 `ManagedCluster` 即可，无需改动控制器或重启。
+- 多个 `ManagedCluster` 也可以指向同一 Secret 的同一 context（逻辑上视为同一个物理集群的不同备份策略/目录），同样支持；备份目录按 `ManagedCluster` 名称隔离。
+- 每个子集群的备份仍写入各自目录：`<BSL prefix>/clusters/<ManagedCluster 名称>/...`，互不干扰。
+- 完整示例见 `velero-mc/examples/06-shared-kubeconfig.yaml`。
+
+`PHASE` 为 `Ready` 表示 kubeconfig（及所选 context）可用且子集群 API 可达；`Unreachable` 时 `status.message` 会给出具体原因（Secret 不存在、kubeconfig 解析失败、context 不存在、API 不可达等）。kubeconfig 需包含内嵌证书/token（若使用 exec 凭证插件，插件二进制需存在于控制器容器内）。
 
 ### 4.5 创建备份
 
@@ -164,9 +217,11 @@ k8s-backups/
         │           ├── velero-backup.json        # 最后写入，存在即表示备份完整
         │           ├── prod-a-daily-20261220.tar.gz
         │           └── prod-a-daily-20261220-logs.gz
-        └── prod-b/
-            └── backups/
-                └── ...
+        ├── prod-b/
+        │   └── backups/
+        │       └── ...
+        └── prod-c/          # 更多子集群同理，按 ManagedCluster 名称分目录
+            └── ...
 ```
 
 ### 4.6 恢复
@@ -227,6 +282,7 @@ effectivePrefix = <bsl.spec.objectStorage.prefix> / <clusterPrefix>
 | --- | --- | --- |
 | `spec.kubeconfigSecretRef.name` | 是 | 控制器命名空间内存放 kubeconfig 的 Secret 名称 |
 | `spec.kubeconfigSecretRef.key` | 否 | Secret 中的 key，默认 `kubeconfig` |
+| `spec.kubeconfigContext` | 否 | 从 Secret 的 kubeconfig 中选择 context（多个子集群共用同一份 kubeconfig 时使用）；为空时使用 kubeconfig 的 `current-context` |
 | `spec.storageLocation` | 否 | 该集群默认使用的 `BackupStorageLocation` 名称；为空时使用默认 BSL |
 | `spec.storagePrefix` | 否 | 集群目录（相对 BSL prefix），默认 `clusters/<name>` |
 | `spec.excludedResources` | 否 | 该集群额外排除的资源（对备份和恢复同时生效）；不能用来重新包含 PVC/PV |
@@ -234,6 +290,8 @@ effectivePrefix = <bsl.spec.objectStorage.prefix> / <clusterPrefix>
 | `status.phase` | - | `Ready` / `Unreachable` / `Paused` |
 | `status.serverVersion` | - | 子集群 Kubernetes GitVersion |
 | `status.message` / `status.conditions` / `status.lastCheckedTime` | - | 连通性检查详情 |
+
+> 多个 `ManagedCluster` 可以引用同一个 `kubeconfigSecretRef`（同一个 Secret 的同一个 key）；通过 `kubeconfigContext` 区分不同子集群，或留空共用 `current-context`。`ManagedCluster` 数量无上限。
 
 ### 6.2 Backup（`velero.io/v1`，由 velero-mc 执行）
 
@@ -316,17 +374,18 @@ make -C velero-mc run-local KUBECONFIG=~/.kube/config
 
 | 包 | 覆盖内容 |
 | --- | --- |
-| `pkg/multicluster/storage` | 前缀校验/防路径穿越、集群目录与对象键布局、AWS INI 凭证解析、BSL → S3 配置（AWS/MinIO/CA/环境变量）、基于 httptest 自包含假 S3 服务（支持 path-style Put/Head/Get 与 aws-chunked 解码）的 Put/Get/Stat 往返与 NotFound 映射 |
+| `pkg/multicluster/cluster` | 多 context kubeconfig 解析：`kubeconfigContext` 选择不同 context（不同 server/token）、空 context 回退 `current-context`、缺失 context / 无 current-context / 空或非法 kubeconfig 报错 |
+| `pkg/multicluster/storage` | 前缀校验/防路径穿越、集群目录与对象键布局、AWS INI 凭证解析、BSL → S3 配置（AWS/MinIO/CA/环境变量）、基于 gofakes3 假 S3 服务的真实 Put/Get/Stat 往返与 NotFound 映射 |
 | `pkg/multicluster/backup` | 资源匹配器（include/exclude/shortName/group/Kind、PVC/PV 强制排除不可绕过）、label 选择器、归档路径、默认备份归档内容断言（PVC/PV/Event/排除标签不存在、managedFields 剥离、metadata/version）、命名空间+label 过滤、includeClusterResources 默认语义、集群级 `excludedResources`、list 失败降级为部分失败与错误日志 |
 | `pkg/multicluster/restore` | 归档解析（版本化路径去重、非法归档/版本拒绝）、PVC/PV 即使存在归档中也不恢复、通用字段清理、Service/SA/Pod/Job/RoleBinding/Webhook 修正、namespaceMapping（含 Namespace 对象重命名、自动建命名空间、subjects 重写）、existingResourcePolicy none/update（Service 保留 clusterIP）、资源/命名空间/label 过滤、CRD 等待 Established 超时 |
-| `pkg/multicluster/controller` | 端到端 backup(dir-a) → 内存 S3 → 跨集群 restore(dir-b，前缀覆盖)：状态、时间戳、过期时间、目录隔离、velero-backup.json、日志；BSL 选择优先级与每集群目录/覆盖；各类校验失败（缺 ManagedCluster/paused/缺 BSL/缺 kubeconfig/无默认 BSL）；无注解 Backup 忽略；终态不重跑；Restore 校验失败；ManagedCluster 连接状态 Ready/Paused/Unreachable |
+| `pkg/multicluster/controller` | 端到端 backup(dir-a) → 内存 S3 → 跨集群 restore(dir-b，前缀覆盖)：状态、时间戳、过期时间、目录隔离、velero-backup.json、日志；**多个子集群（prod-a/prod-b/prod-c）共用同一份 kubeconfig Secret、按 `kubeconfigContext` 区分并各自备份到独立目录**；BSL 选择优先级与每集群目录/覆盖；各类校验失败（缺 ManagedCluster/paused/缺 BSL/缺 kubeconfig/无默认 BSL/context 不存在）；无注解 Backup 忽略；终态不重跑；Restore 校验失败；ManagedCluster 连接状态 Ready/Paused/Unreachable |
 
 目录结构：
 
 ```text
 cmd/velero-mc/                              控制器入口（Velero 主模块内）
 pkg/multicluster/apis/mc/v1alpha1/          ManagedCluster 类型与注解常量
-pkg/multicluster/cluster/                   kubeconfig -> discovery + dynamic 客户端
+pkg/multicluster/cluster/                   kubeconfig -> discovery + dynamic 客户端（支持 context 选择）
 pkg/multicluster/storage/                   对象键布局、MemoryStore、S3 存储、BSL 解析
 pkg/multicluster/backup/                    备份引擎（过滤、采集、归档）
 pkg/multicluster/restore/                   恢复引擎（归档解析、资源修正、排序、应用）
@@ -338,7 +397,7 @@ velero-mc/README.md                         本文档
 velero-mc/Dockerfile                        velero-mc 镜像构建（构建上下文为仓库根）
 velero-mc/Makefile                          构建/测试/部署快捷命令
 velero-mc/deploy/                           CRD、RBAC、Deployment、kustomization
-velero-mc/examples/                         示例 YAML
+velero-mc/examples/                         示例 YAML（含 06-shared-kubeconfig.yaml 多子集群共用 kubeconfig 示例）
 ```
 
 > 与上游 Velero 的关系：所有新增代码都在新目录/新文件中，未改动 Velero 原有 Go 源码与 `go.mod`（`minio-go` 已是 Velero 的间接依赖且版本一致），因此后续 `git rebase`/合并上游 `main` 不会产生冲突。

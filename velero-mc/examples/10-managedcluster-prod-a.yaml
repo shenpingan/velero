@@ -16,6 +16,10 @@ spec:
   kubeconfigSecretRef:
     name: kubeconfig-prod-a
     key: kubeconfig
+  # 如果该 Secret 中的 kubeconfig 包含多个 context（多个子集群共用一份
+  # kubeconfig），用 kubeconfigContext 指定本子集群使用的 context；
+  # 留空则使用 kubeconfig 的 current-context。示例见 06-shared-kubeconfig.yaml。
+  # kubeconfigContext: prod-a
   # Default BackupStorageLocation for this cluster. If omitted, the BSL with
   # spec.default=true is used.
   storageLocation: s3-main
