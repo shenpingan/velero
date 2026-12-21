@@ -1,4 +1,6 @@
-# 跨集群恢复：把 prod-a 的备份恢复到另一个子集群 prod-b。
+# 跨集群恢复（兼容写法：velero.io/v1 Restore + 注解）。原生 CRD 写法见
+# 41-mc-restore-cross-cluster.yaml（spec.cluster / spec.storagePrefix）。
+# 把 prod-a 的备份恢复到另一个子集群 prod-b。
 #
 # 前置条件：目标 ManagedCluster "prod-b" 已注册。可以：
 #   - 使用 06-shared-kubeconfig.yaml 一次注册 prod-a / prod-b（共用一份 kubeconfig），或

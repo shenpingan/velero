@@ -1,5 +1,7 @@
-# Back up sub cluster "prod-a" (selected by the mc.velero.io/cluster annotation).
-# On the master cluster:
+# 原生 velero.io/v1 Backup + mc.velero.io/cluster 注解（兼容写法）。
+# 推荐的写法是原生 CRD mc.velero.io/v1alpha1 Backup（见 21-mc-backup.yaml），
+# 目标集群写在 spec.cluster 中；两种写法效果完全一致，可共存。
+# 在 master 集群执行：
 #   kubectl -n velero apply -f velero-mc/examples/20-backup.yaml
 #   kubectl -n velero get backups.velero.io -w
 apiVersion: velero.io/v1

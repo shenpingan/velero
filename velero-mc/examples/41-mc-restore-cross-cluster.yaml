@@ -1,0 +1,20 @@
+# 跨集群恢复：把 prod-a 的备份恢复到另一个子集群 prod-b（原生 CRD 写法）。
+#
+# 前置条件：目标 ManagedCluster "prod-b" 已注册。可以：
+#   - 使用 06-shared-kubeconfig.yaml 一次注册 prod-a / prod-b（共用一份 kubeconfig），或
+#   - 参考 05/10 为 prod-b 单独创建 kubeconfig Secret 与 ManagedCluster。
+#
+# 默认情况下 Restore 从目标集群自己的目录（<prefix>/clusters/prod-b/...）读取备份。
+# spec.storagePrefix 指定从 prod-a 的目录读取备份。
+apiVersion: mc.velero.io/v1alpha1
+kind: Restore
+metadata:
+  name: prod-b-restore-from-prod-a
+  namespace: velero
+spec:
+  cluster: prod-b
+  # 从 prod-a 的目录读取备份。
+  storagePrefix: clusters/prod-a
+  backupName: prod-a-daily-20261220
+  namespaceMapping:
+    app: app

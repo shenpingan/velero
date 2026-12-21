@@ -1,0 +1,31 @@
+# 备份子集群 "prod-a"（原生 CRD 写法：mc.velero.io/v1alpha1 Backup，目标集群写在 spec.cluster）。
+# 在 master 集群执行：
+#   kubectl -n velero apply -f velero-mc/examples/21-mc-backup.yaml
+#   kubectl -n velero get backups.mc.velero.io -w
+#
+# 说明：spec 内除 cluster / storagePrefix 外，其余字段与 velero.io/v1 Backup 完全一致
+# （ttl、includedNamespaces、excludedResources、labelSelector、storageLocation ...）。
+apiVersion: mc.velero.io/v1alpha1
+kind: Backup
+metadata:
+  name: prod-a-daily-20261220
+  namespace: velero
+spec:
+  # 必填：目标子集群（控制器命名空间下 ManagedCluster 的 metadata.name）。
+  cluster: prod-a
+  # 可选：仅本次备份覆盖集群目录（相对 BackupStorageLocation 前缀）。
+  # storagePrefix: clusters/prod-a
+  # 可选：选择不同于 ManagedCluster 默认值的 BackupStorageLocation。
+  # storageLocation: s3-prod-a
+  # 可选保留时间（默认 720h = 30 天）。
+  ttl: 168h0m0s
+  # 可选过滤（与 Velero Backup 语义一致）：
+  # includedNamespaces: ["default", "app"]
+  # excludedNamespaces: ["kube-system"]
+  # excludedResources: ["horizontalpodautoscalers"]
+  # labelSelector:
+  #   matchLabels:
+  #     app: web
+  #
+  # 注意：persistentvolumeclaims / persistentvolumes（以及 events、nodes、
+  # Velero 内部资源等默认排除项）始终不备份，即使写在这里也会被忽略。

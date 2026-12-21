@@ -1,6 +1,7 @@
 # Run from anywhere: make -C velero-mc <target>
 ROOT    := $(abspath ..)
 BINARY  := velero-mc
+CLI     := velero-mcctl
 IMAGE   ?= velero-mc:latest
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X github.com/velero-io/velero/pkg/multicluster/version.Version=$(VERSION)
@@ -10,15 +11,16 @@ KUBECONFIG ?= $(HOME)/.kube/config
 
 build:
 	cd $(ROOT) && CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(BINARY) ./cmd/velero-mc
+	cd $(ROOT) && CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/$(CLI) ./cmd/velero-mcctl
 
 test:
-	cd $(ROOT) && go test ./pkg/multicluster/... ./cmd/velero-mc/...
+	cd $(ROOT) && go test ./pkg/multicluster/... ./cmd/velero-mc/... ./cmd/velero-mcctl/...
 
 vet:
-	cd $(ROOT) && go vet ./pkg/multicluster/... ./cmd/velero-mc/...
+	cd $(ROOT) && go vet ./pkg/multicluster/... ./cmd/velero-mc/... ./cmd/velero-mcctl/...
 
 fmt:
-	cd $(ROOT) && gofmt -w cmd/velero-mc pkg/multicluster
+	cd $(ROOT) && gofmt -w cmd/velero-mc cmd/velero-mcctl pkg/multicluster
 
 docker-build:
 	cd $(ROOT) && docker build -f velero-mc/Dockerfile --build-arg VERSION=$(VERSION) -t $(IMAGE) .

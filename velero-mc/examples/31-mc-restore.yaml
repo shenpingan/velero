@@ -1,0 +1,24 @@
+# 把备份 "prod-a-daily-20261220" 恢复到子集群 "prod-a"（原生 CRD 写法：mc.velero.io/v1alpha1 Restore）。
+# 在 master 集群执行：
+#   kubectl -n velero apply -f velero-mc/examples/31-mc-restore.yaml
+#   kubectl -n velero get restores.mc.velero.io -w
+apiVersion: mc.velero.io/v1alpha1
+kind: Restore
+metadata:
+  name: prod-a-restore-20261220
+  namespace: velero
+spec:
+  # 必填：恢复目标子集群（控制器命名空间下 ManagedCluster 的 metadata.name）。
+  cluster: prod-a
+  # 必填：要恢复的备份名称。
+  backupName: prod-a-daily-20261220
+  # none（默认）：保留已存在对象；update：替换已存在对象。
+  existingResourcePolicy: none
+  # 恢复时重命名命名空间：
+  # namespaceMapping:
+  #   app: app-restored
+  # 只恢复备份中的一部分：
+  # includedNamespaces: ["app"]
+  # excludedResources: ["services"]
+  #
+  # PVC/PV 对象永远不会恢复，即使归档中包含它们。

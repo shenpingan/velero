@@ -9,17 +9,26 @@ kind: ClusterRole
 metadata:
   name: velero-mc
 rules:
+# velero.io/v1 Backup/Restore status is written by updating the main resource
+# (the upstream CRD does not enable the status subresource), hence "update".
 - apiGroups: ["velero.io"]
-  resources: ["backups", "restores", "backupstoragelocations"]
+  resources: ["backups", "restores"]
+  verbs: ["get", "list", "watch", "update"]
+- apiGroups: ["velero.io"]
+  resources: ["backupstoragelocations"]
   verbs: ["get", "list", "watch"]
-- apiGroups: ["velero.io"]
-  resources: ["backups/status", "restores/status"]
-  verbs: ["get", "update", "patch"]
 - apiGroups: ["mc.velero.io"]
   resources: ["managedclusters"]
   verbs: ["get", "list", "watch"]
 - apiGroups: ["mc.velero.io"]
   resources: ["managedclusters/status"]
+  verbs: ["get", "update", "patch"]
+# Native mc.velero.io Backup/Restore requests.
+- apiGroups: ["mc.velero.io"]
+  resources: ["backups", "restores"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["mc.velero.io"]
+  resources: ["backups/status", "restores/status"]
   verbs: ["get", "update", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

@@ -34,6 +34,8 @@ var (
 	restoresGVR        = velerov1.SchemeGroupVersion.WithResource("restores")
 	bslsGVR            = velerov1.SchemeGroupVersion.WithResource("backupstoragelocations")
 	managedClustersGVR = mcv1alpha1.ManagedClusterGVR
+	mcBackupsGVR       = mcv1alpha1.BackupGVR
+	mcRestoresGVR      = mcv1alpha1.RestoreGVR
 )
 
 // Options configures the controller.
@@ -69,6 +71,12 @@ type Controller struct {
 	backupQueue  workqueue.TypedRateLimitingInterface[string]
 	restoreQueue workqueue.TypedRateLimitingInterface[string]
 	clusterQueue workqueue.TypedRateLimitingInterface[string]
+
+	// Queues for the native mc.velero.io Backup/Restore resources. They are
+	// kept separate from the velero.io queues because both resources can use
+	// the same namespace/name key.
+	mcBackupQueue  workqueue.TypedRateLimitingInterface[string]
+	mcRestoreQueue workqueue.TypedRateLimitingInterface[string]
 
 	remoteClientFactory RemoteClientFactory
 	storeFactory        StoreFactory
@@ -124,6 +132,14 @@ func New(clientConfig *rest.Config, opts Options, logger *slog.Logger) (*Control
 			workqueue.DefaultTypedControllerRateLimiter[string](),
 			workqueue.TypedRateLimitingQueueConfig[string]{Name: "managedclusters"},
 		),
+		mcBackupQueue: workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[string](),
+			workqueue.TypedRateLimitingQueueConfig[string]{Name: "mc-backups"},
+		),
+		mcRestoreQueue: workqueue.NewTypedRateLimitingQueueWithConfig(
+			workqueue.DefaultTypedControllerRateLimiter[string](),
+			workqueue.TypedRateLimitingQueueConfig[string]{Name: "mc-restores"},
+		),
 		now: time.Now,
 	}
 	c.remoteClientFactory = defaultRemoteClientFactory
@@ -135,35 +151,62 @@ func New(clientConfig *rest.Config, opts Options, logger *slog.Logger) (*Control
 	// controller namespace because Velero API objects live in a single namespace.
 	clusterInformer := c.factory.ForResource(managedClustersGVR).Informer()
 	if _, err := clusterInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) { c.enqueue(c.clusterQueue, obj, true) },
+		AddFunc: func(obj interface{}) { c.enqueue(c.clusterQueue, obj, false) },
 		UpdateFunc: func(oldObj, newObj interface{}) {
-			c.enqueueUpdate(c.clusterQueue, oldObj, newObj, true)
+			c.enqueueUpdate(c.clusterQueue, oldObj, newObj, false)
 		},
-		DeleteFunc: func(obj interface{}) { c.enqueue(c.clusterQueue, obj, true) },
+		DeleteFunc: func(obj interface{}) { c.enqueue(c.clusterQueue, obj, false) },
 	}); err != nil {
 		return nil, fmt.Errorf("register ManagedCluster handler: %w", err)
 	}
 
+	// velero.io/v1 Backup/Restore are only managed when they carry the
+	// mc.velero.io/cluster annotation.
 	backupInformer := c.factory.ForResource(backupsGVR).Informer()
 	if _, err := backupInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) { c.enqueue(c.backupQueue, obj, false) },
+		AddFunc: func(obj interface{}) { c.enqueue(c.backupQueue, obj, true) },
 		UpdateFunc: func(oldObj, newObj interface{}) {
-			c.enqueueUpdate(c.backupQueue, oldObj, newObj, false)
+			c.enqueueUpdate(c.backupQueue, oldObj, newObj, true)
 		},
-		DeleteFunc: func(obj interface{}) { c.enqueue(c.backupQueue, obj, false) },
+		DeleteFunc: func(obj interface{}) { c.enqueue(c.backupQueue, obj, true) },
 	}); err != nil {
 		return nil, fmt.Errorf("register Backup handler: %w", err)
 	}
 
 	restoreInformer := c.factory.ForResource(restoresGVR).Informer()
 	if _, err := restoreInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) { c.enqueue(c.restoreQueue, obj, false) },
+		AddFunc: func(obj interface{}) { c.enqueue(c.restoreQueue, obj, true) },
 		UpdateFunc: func(oldObj, newObj interface{}) {
-			c.enqueueUpdate(c.restoreQueue, oldObj, newObj, false)
+			c.enqueueUpdate(c.restoreQueue, oldObj, newObj, true)
 		},
-		DeleteFunc: func(obj interface{}) { c.enqueue(c.restoreQueue, obj, false) },
+		DeleteFunc: func(obj interface{}) { c.enqueue(c.restoreQueue, obj, true) },
 	}); err != nil {
 		return nil, fmt.Errorf("register Restore handler: %w", err)
+	}
+
+	// mc.velero.io/v1alpha1 Backup/Restore are native velero-mc resources, so
+	// every object in the controller namespace is managed (spec.cluster is the
+	// target cluster).
+	mcBackupInformer := c.factory.ForResource(mcBackupsGVR).Informer()
+	if _, err := mcBackupInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj interface{}) { c.enqueue(c.mcBackupQueue, obj, false) },
+		UpdateFunc: func(oldObj, newObj interface{}) {
+			c.enqueueUpdate(c.mcBackupQueue, oldObj, newObj, false)
+		},
+		DeleteFunc: func(obj interface{}) { c.enqueue(c.mcBackupQueue, obj, false) },
+	}); err != nil {
+		return nil, fmt.Errorf("register mc.velero.io Backup handler: %w", err)
+	}
+
+	mcRestoreInformer := c.factory.ForResource(mcRestoresGVR).Informer()
+	if _, err := mcRestoreInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj interface{}) { c.enqueue(c.mcRestoreQueue, obj, false) },
+		UpdateFunc: func(oldObj, newObj interface{}) {
+			c.enqueueUpdate(c.mcRestoreQueue, oldObj, newObj, false)
+		},
+		DeleteFunc: func(obj interface{}) { c.enqueue(c.mcRestoreQueue, obj, false) },
+	}); err != nil {
+		return nil, fmt.Errorf("register mc.velero.io Restore handler: %w", err)
 	}
 
 	return c, nil
@@ -191,7 +234,7 @@ func (c *Controller) SetStoreFactory(f StoreFactory) {
 	}
 }
 
-func (c *Controller) enqueueUpdate(q workqueue.TypedRateLimitingInterface[string], oldObj, newObj interface{}, allNamespaces bool) {
+func (c *Controller) enqueueUpdate(q workqueue.TypedRateLimitingInterface[string], oldObj, newObj interface{}, requireClusterAnnotation bool) {
 	oldU, okOld := objectFromInterface(oldObj)
 	newU, okNew := objectFromInterface(newObj)
 	if !okOld || !okNew {
@@ -204,16 +247,17 @@ func (c *Controller) enqueueUpdate(q workqueue.TypedRateLimitingInterface[string
 		oldU.GetDeletionTimestamp().Equal(newU.GetDeletionTimestamp()) {
 		return
 	}
-	c.enqueue(q, newObj, allNamespaces)
+	c.enqueue(q, newObj, requireClusterAnnotation)
 }
 
-func (c *Controller) enqueue(q workqueue.TypedRateLimitingInterface[string], obj interface{}, allNamespaces bool) {
+func (c *Controller) enqueue(q workqueue.TypedRateLimitingInterface[string], obj interface{}, requireClusterAnnotation bool) {
 	u, ok := objectFromInterface(obj)
 	if !ok {
 		return
 	}
-	if !allNamespaces {
-		// Only Backup/Restore objects that target a sub cluster are managed here.
+	if requireClusterAnnotation {
+		// Only velero.io/v1 Backup/Restore objects that target a sub cluster
+		// through the annotation are managed here.
 		if u.GetAnnotations()[mcv1alpha1.AnnotationCluster] == "" {
 			return
 		}
@@ -250,6 +294,8 @@ func (c *Controller) Run(ctx context.Context) error {
 		c.backupQueue.ShutDown()
 		c.restoreQueue.ShutDown()
 		c.clusterQueue.ShutDown()
+		c.mcBackupQueue.ShutDown()
+		c.mcRestoreQueue.ShutDown()
 		wg.Wait()
 	}()
 
@@ -263,7 +309,7 @@ func (c *Controller) Run(ctx context.Context) error {
 	c.logger.Info("informer caches synced", "namespace", c.opts.Namespace)
 
 	for i := 0; i < c.opts.Workers; i++ {
-		wg.Add(3)
+		wg.Add(5)
 		go func() {
 			defer wg.Done()
 			for c.processNextBackup(ctx) {
@@ -277,6 +323,16 @@ func (c *Controller) Run(ctx context.Context) error {
 		go func() {
 			defer wg.Done()
 			for c.processNextCluster(ctx) {
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for c.processNextMCBackup(ctx) {
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for c.processNextMCRestore(ctx) {
 			}
 		}()
 	}
@@ -314,6 +370,38 @@ func (c *Controller) processNextRestore(ctx context.Context) bool {
 		return true
 	}
 	c.restoreQueue.Forget(key)
+	return true
+}
+
+func (c *Controller) processNextMCBackup(ctx context.Context) bool {
+	key, shutdown := c.mcBackupQueue.Get()
+	if shutdown {
+		return false
+	}
+	defer c.mcBackupQueue.Done(key)
+
+	if err := c.reconcileMCBackup(ctx, key); err != nil {
+		c.logger.Error("reconcile mc.velero.io Backup failed; will retry", "key", key, "error", err)
+		c.mcBackupQueue.AddRateLimited(key)
+		return true
+	}
+	c.mcBackupQueue.Forget(key)
+	return true
+}
+
+func (c *Controller) processNextMCRestore(ctx context.Context) bool {
+	key, shutdown := c.mcRestoreQueue.Get()
+	if shutdown {
+		return false
+	}
+	defer c.mcRestoreQueue.Done(key)
+
+	if err := c.reconcileMCRestore(ctx, key); err != nil {
+		c.logger.Error("reconcile mc.velero.io Restore failed; will retry", "key", key, "error", err)
+		c.mcRestoreQueue.AddRateLimited(key)
+		return true
+	}
+	c.mcRestoreQueue.Forget(key)
 	return true
 }
 

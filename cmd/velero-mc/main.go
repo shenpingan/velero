@@ -33,8 +33,8 @@ func main() {
 		showVersion          bool
 	)
 	flag.StringVar(&kubeconfig, "kubeconfig", "", "Path to the master cluster kubeconfig. Defaults to in-cluster config, then $KUBECONFIG / ~/.kube/config.")
-	flag.StringVar(&namespace, "namespace", envOr("VELERO_NAMESPACE", "velero"), "Namespace on the master cluster holding ManagedClusters, BackupStorageLocations, Backups, Restores and Secrets.")
-	flag.IntVar(&workers, "workers", 2, "Number of concurrent workers for each queue (backups, restores, clusters).")
+	flag.StringVar(&namespace, "namespace", envOr("VELERO_NAMESPACE", "velero"), "Namespace on the master cluster holding ManagedClusters, BackupStorageLocations, Backup/Restore objects (velero.io/v1 and mc.velero.io/v1alpha1) and Secrets.")
+	flag.IntVar(&workers, "workers", 2, "Number of concurrent workers for each queue (velero.io backups/restores, mc.velero.io backups/restores, clusters).")
 	flag.DurationVar(&clusterCheckInterval, "cluster-check-interval", 60*time.Second, "How often sub cluster connectivity is re-checked.")
 	flag.DurationVar(&resyncPeriod, "resync-period", 10*time.Minute, "Informer resync period.")
 	flag.StringVar(&logLevel, "log-level", "info", "Log level: debug, info, warn or error.")

@@ -1,9 +1,10 @@
 // Package v1alpha1 contains the API types of the velero-mc multi-cluster extension.
 //
-// velero-mc reuses Velero's own APIs (velero.io/v1 Backup, Restore and
-// BackupStorageLocation) for everything that is a backup/restore request. The
-// only additional API is ManagedCluster, which registers a sub cluster whose
-// kubeconfig is stored in a Secret on the master cluster.
+// velero-mc defines native CRDs in the mc.velero.io group: ManagedCluster
+// registers a sub cluster, and Backup/Restore are the multi-cluster backup and
+// restore requests that select their target cluster through spec.cluster.
+// For compatibility, velero.io/v1 Backup/Restore objects annotated with
+// mc.velero.io/cluster are still accepted as well.
 package v1alpha1
 
 import (
@@ -14,6 +15,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sjson "k8s.io/apimachinery/pkg/util/json"
+
+	velerov1 "github.com/velero-io/velero/pkg/apis/velero/v1"
 )
 
 const (
@@ -23,27 +26,41 @@ const (
 	Version = "v1alpha1"
 	// KindManagedCluster is the kind of a registered sub cluster.
 	KindManagedCluster = "ManagedCluster"
+	// KindBackup is the kind of a native multi-cluster backup request.
+	KindBackup = "Backup"
+	// KindRestore is the kind of a native multi-cluster restore request.
+	KindRestore = "Restore"
 )
 
 // SchemeGroupVersion is group version used to register these objects.
 var SchemeGroupVersion = schema.GroupVersion{Group: GroupName, Version: Version}
 
-// ManagedClusterGVR is the GroupVersionResource for ManagedCluster objects.
-var ManagedClusterGVR = SchemeGroupVersion.WithResource("managedclusters")
+// GVRs of the mc.velero.io resources.
+var (
+	// ManagedClusterGVR is the GroupVersionResource for ManagedCluster objects.
+	ManagedClusterGVR = SchemeGroupVersion.WithResource("managedclusters")
+	// BackupGVR is the GroupVersionResource for mc.velero.io Backup objects.
+	BackupGVR = SchemeGroupVersion.WithResource("backups")
+	// RestoreGVR is the GroupVersionResource for mc.velero.io Restore objects.
+	RestoreGVR = SchemeGroupVersion.WithResource("restores")
+)
 
 const (
 	// AnnotationCluster selects the target sub cluster (a ManagedCluster name in
-	// the controller namespace) for a velero.io/v1 Backup or Restore.
+	// the controller namespace) for a velero.io/v1 Backup or Restore. The native
+	// mc.velero.io/v1alpha1 Backup/Restore resources use spec.cluster instead;
+	// this annotation is kept for compatibility with Velero resources.
 	AnnotationCluster = "mc.velero.io/cluster"
 
 	// AnnotationStorageLocation overrides the BackupStorageLocation used for a
-	// Backup or Restore. For Backups the precedence is:
+	// velero.io/v1 Backup or Restore. For Backups the precedence is:
 	// annotation > backup.spec.storageLocation > ManagedCluster.spec.storageLocation > default BSL.
 	AnnotationStorageLocation = "mc.velero.io/storage-location"
 
 	// AnnotationStoragePrefix overrides the cluster-relative directory (a path
 	// under the BackupStorageLocation prefix) used to store the objects of a
-	// Backup or Restore. Example: "clusters/prod-a".
+	// velero.io/v1 Backup or Restore. Example: "clusters/prod-a". The native
+	// mc.velero.io/v1alpha1 resources use spec.storagePrefix instead.
 	AnnotationStoragePrefix = "mc.velero.io/storage-prefix"
 )
 
@@ -117,6 +134,78 @@ type ManagedClusterStatus struct {
 
 	// Conditions contains detailed connectivity conditions.
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// Backup is a native velero-mc backup request. It selects its target cluster
+// through the typed spec.cluster field and embeds Velero's BackupSpec, so all
+// Velero backup options (ttl, includedNamespaces, storageLocation, filters...)
+// keep their original field names. A velero.io/v1 Backup annotated with
+// mc.velero.io/cluster is still supported and behaves identically.
+type Backup struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec   BackupSpec   `json:"spec,omitempty"`
+	Status BackupStatus `json:"status,omitempty"`
+}
+
+// BackupSpec defines the desired state of a mc.velero.io Backup.
+type BackupSpec struct {
+	// Cluster is the name of the ManagedCluster (in the controller namespace)
+	// that is backed up.
+	Cluster string `json:"cluster"`
+
+	// StoragePrefix overrides the cluster directory (a path under the
+	// BackupStorageLocation prefix) for this backup only. If empty,
+	// ManagedCluster.spec.storagePrefix (default "clusters/<cluster>") is used.
+	StoragePrefix string `json:"storagePrefix,omitempty"`
+
+	// BackupSpec holds the standard Velero backup options (ttl,
+	// includedNamespaces, excludedResources, labelSelector, storageLocation...).
+	velerov1.BackupSpec `json:",inline"`
+}
+
+// BackupStatus defines the observed state of a mc.velero.io Backup. It has the
+// same shape as velero.io/v1 BackupStatus.
+type BackupStatus struct {
+	velerov1.BackupStatus `json:",inline"`
+}
+
+// Restore is a native velero-mc restore request. It selects its target cluster
+// through the typed spec.cluster field and embeds Velero's RestoreSpec, so all
+// Velero restore options (backupName, namespaceMapping,
+// existingResourcePolicy...) keep their original field names. A velero.io/v1
+// Restore annotated with mc.velero.io/cluster is still supported.
+type Restore struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec   RestoreSpec   `json:"spec,omitempty"`
+	Status RestoreStatus `json:"status,omitempty"`
+}
+
+// RestoreSpec defines the desired state of a mc.velero.io Restore.
+type RestoreSpec struct {
+	// Cluster is the name of the ManagedCluster (in the controller namespace)
+	// that is restored into.
+	Cluster string `json:"cluster"`
+
+	// StoragePrefix overrides the cluster directory (a path under the
+	// BackupStorageLocation prefix) that the backup is read from. It is used
+	// for cross-cluster restores, e.g. "clusters/prod-a" to restore a prod-a
+	// backup into another cluster. If empty, the target cluster's directory is
+	// used.
+	StoragePrefix string `json:"storagePrefix,omitempty"`
+
+	// RestoreSpec holds the standard Velero restore options (backupName,
+	// namespaceMapping, includedNamespaces, existingResourcePolicy...).
+	velerov1.RestoreSpec `json:",inline"`
+}
+
+// RestoreStatus defines the observed state of a mc.velero.io Restore. It has
+// the same shape as velero.io/v1 RestoreStatus.
+type RestoreStatus struct {
+	velerov1.RestoreStatus `json:",inline"`
 }
 
 // FromUnstructured converts an unstructured ManagedCluster into its typed form.

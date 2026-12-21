@@ -1,4 +1,6 @@
-# Restore backup "prod-a-daily-20261220" into sub cluster "prod-a".
+# 原生 velero.io/v1 Restore + mc.velero.io/cluster 注解（兼容写法）。
+# 推荐的写法是原生 CRD mc.velero.io/v1alpha1 Restore（见 31-mc-restore.yaml）。
+# 把备份 "prod-a-daily-20261220" 恢复到子集群 "prod-a"。
 apiVersion: velero.io/v1
 kind: Restore
 metadata:

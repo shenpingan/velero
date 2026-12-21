@@ -25,8 +25,22 @@ func isRestoreTerminal(phase velerov1.RestorePhase) bool {
 	return false
 }
 
-// reconcileRestore restores a Velero Restore that is annotated with a target
-// ManagedCluster from S3 into the sub cluster.
+// restoreRequest is the normalized form of a restore request, built either
+// from a native mc.velero.io/v1alpha1 Restore (target cluster in spec.cluster)
+// or from a velero.io/v1 Restore annotated with mc.velero.io/cluster.
+type restoreRequest struct {
+	name            string
+	clusterName     string
+	storageLocation string
+	storagePrefix   string
+	spec            *velerov1.RestoreSpec
+	setStatus       func(ctx context.Context, mutate func(*velerov1.RestoreStatus)) error
+	// clusterHint explains where the target cluster comes from, for messages.
+	clusterHint string
+}
+
+// reconcileRestore restores a velero.io/v1 Restore that is annotated with a
+// target ManagedCluster from S3 into the sub cluster.
 func (c *Controller) reconcileRestore(ctx context.Context, key string) error {
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil || namespace != c.opts.Namespace {
@@ -52,13 +66,72 @@ func (c *Controller) reconcileRestore(ctx context.Context, key string) error {
 		return nil
 	}
 
+	return c.executeRestore(ctx, &restoreRequest{
+		name:            name,
+		clusterName:     clusterName,
+		storageLocation: r.Annotations[mcv1alpha1.AnnotationStorageLocation],
+		storagePrefix:   r.Annotations[mcv1alpha1.AnnotationStoragePrefix],
+		spec:            &r.Spec,
+		setStatus: func(ctx context.Context, mutate func(*velerov1.RestoreStatus)) error {
+			return c.setRestoreStatus(ctx, name, mutate)
+		},
+		clusterHint: fmt.Sprintf("set annotation %s on the Restore", mcv1alpha1.AnnotationCluster),
+	})
+}
+
+// reconcileMCRestore restores a native mc.velero.io/v1alpha1 Restore into the
+// ManagedCluster named in spec.cluster.
+func (c *Controller) reconcileMCRestore(ctx context.Context, key string) error {
+	namespace, name, err := cache.SplitMetaNamespaceKey(key)
+	if err != nil || namespace != c.opts.Namespace {
+		return nil
+	}
+
+	u, err := c.dyn.Resource(mcRestoresGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	r := &mcv1alpha1.Restore{}
+	if err := mcv1alpha1.FromUnstructuredMap(u.Object, r); err != nil {
+		return fmt.Errorf("decode mc.velero.io Restore %s/%s: %w", namespace, name, err)
+	}
+	if isRestoreTerminal(r.Status.Phase) {
+		return nil
+	}
+
+	return c.executeRestore(ctx, &restoreRequest{
+		name:          name,
+		clusterName:   r.Spec.Cluster,
+		storagePrefix: r.Spec.StoragePrefix,
+		spec:          &r.Spec.RestoreSpec,
+		setStatus: func(ctx context.Context, mutate func(*velerov1.RestoreStatus)) error {
+			return c.setMCRestoreStatus(ctx, name, mutate)
+		},
+		clusterHint: "set spec.cluster on the Restore",
+	})
+}
+
+// executeRestore performs the restore described by req, regardless of whether
+// the request came from a mc.velero.io or a velero.io Restore object.
+func (c *Controller) executeRestore(ctx context.Context, req *restoreRequest) error {
+	name := req.name
+	clusterName := req.clusterName
 	logger := c.logger.With("restore", name, "cluster", clusterName)
 	failValidation := func(msg string) error {
 		logger.Warn("restore validation failed", "reason", msg)
-		return c.setRestoreFailedValidation(ctx, name, msg)
+		return req.setStatus(ctx, func(st *velerov1.RestoreStatus) {
+			markRestoreFailedValidation(st, msg, metav1.NewTime(c.now().UTC()))
+		})
 	}
 
-	backupName := r.Spec.BackupName
+	if clusterName == "" {
+		return failValidation(fmt.Sprintf("spec.cluster is required (%s)", req.clusterHint))
+	}
+
+	backupName := req.spec.BackupName
 	if backupName == "" {
 		return failValidation("spec.backupName is required")
 	}
@@ -69,7 +142,7 @@ func (c *Controller) reconcileRestore(ctx context.Context, key string) error {
 	mc, err := c.getManagedCluster(ctx, clusterName)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return failValidation(fmt.Sprintf("ManagedCluster %q not found in namespace %q (set annotation %s on the Restore)", clusterName, c.opts.Namespace, mcv1alpha1.AnnotationCluster))
+			return failValidation(fmt.Sprintf("ManagedCluster %q not found in namespace %q (%s)", clusterName, c.opts.Namespace, req.clusterHint))
 		}
 		return err
 	}
@@ -77,14 +150,14 @@ func (c *Controller) reconcileRestore(ctx context.Context, key string) error {
 		return failValidation(fmt.Sprintf("ManagedCluster %q is paused", clusterName))
 	}
 
-	bsl, err := c.resolveBSL(ctx, r.Annotations[mcv1alpha1.AnnotationStorageLocation], mc)
+	bsl, err := c.resolveBSL(ctx, req.storageLocation, mc)
 	if err != nil {
 		if isValidationError(err) {
 			return failValidation(err.Error())
 		}
 		return err
 	}
-	prefix, err := storagePrefixForCluster(bsl, clusterName, mc, r.Annotations[mcv1alpha1.AnnotationStoragePrefix])
+	prefix, err := storagePrefixForCluster(bsl, clusterName, mc, req.storagePrefix)
 	if err != nil {
 		return failValidation(err.Error())
 	}
@@ -105,7 +178,7 @@ func (c *Controller) reconcileRestore(ctx context.Context, key string) error {
 		Phase:          velerov1.RestorePhaseInProgress,
 		StartTimestamp: &start,
 	}
-	if err := c.setRestoreStatus(ctx, name, func(st *velerov1.RestoreStatus) { *st = inProgress }); err != nil {
+	if err := req.setStatus(ctx, func(st *velerov1.RestoreStatus) { *st = inProgress }); err != nil {
 		return err
 	}
 	logger.Info("starting restore", "backup", backupName, "storageLocation", bsl.Name, "prefix", prefix)
@@ -122,7 +195,7 @@ func (c *Controller) reconcileRestore(ctx context.Context, key string) error {
 			reason = fmt.Sprintf("check backup %q in storage location %q: %v", backupName, bsl.Name, err)
 		}
 		logger.Error("restore pre-check failed", "reason", reason)
-		return c.finishRestoreFailure(ctx, name, &start, reason)
+		return c.finishRestoreFailure(ctx, req, &start, reason)
 	}
 
 	tarballKey := storage.BackupTarballKey(prefix, backupName)
@@ -133,11 +206,11 @@ func (c *Controller) reconcileRestore(ctx context.Context, key string) error {
 		}
 		reason := fmt.Sprintf("download backup archive %q: %v", tarballKey, err)
 		logger.Error("restore pre-check failed", "reason", reason)
-		return c.finishRestoreFailure(ctx, name, &start, reason)
+		return c.finishRestoreFailure(ctx, req, &start, reason)
 	}
 	defer tarball.Close()
 
-	res, runErr := restore.Run(ctx, logger, remoteClient, &r.Spec, tarball, restore.Options{
+	res, runErr := restore.Run(ctx, logger, remoteClient, req.spec, tarball, restore.Options{
 		ExcludedResources: mc.Spec.ExcludedResources,
 	})
 	if runErr != nil {
@@ -147,7 +220,7 @@ func (c *Controller) reconcileRestore(ctx context.Context, key string) error {
 			return ctx.Err()
 		}
 		logger.Error("restore failed", "error", runErr)
-		return c.finishRestoreFailure(ctx, name, &start, fmt.Sprintf("run restore: %v", runErr))
+		return c.finishRestoreFailure(ctx, req, &start, fmt.Sprintf("run restore: %v", runErr))
 	}
 
 	warnings := append([]string(nil), res.Warnings...)
@@ -179,7 +252,7 @@ func (c *Controller) reconcileRestore(ctx context.Context, key string) error {
 			ItemsRestored: res.ItemsRestored,
 		},
 	}
-	if err := c.setRestoreStatus(ctx, name, func(st *velerov1.RestoreStatus) { *st = finalStatus }); err != nil {
+	if err := req.setStatus(ctx, func(st *velerov1.RestoreStatus) { *st = finalStatus }); err != nil {
 		return err
 	}
 	logger.Info("restore finished",
@@ -188,7 +261,14 @@ func (c *Controller) reconcileRestore(ctx context.Context, key string) error {
 	return nil
 }
 
-func (c *Controller) finishRestoreFailure(ctx context.Context, name string, start *metav1.Time, reason string) error {
+func markRestoreFailedValidation(st *velerov1.RestoreStatus, msg string, now metav1.Time) {
+	st.Phase = velerov1.RestorePhaseFailedValidation
+	st.ValidationErrors = append(st.ValidationErrors, msg)
+	st.FailureReason = msg
+	st.CompletionTimestamp = &now
+}
+
+func (c *Controller) finishRestoreFailure(ctx context.Context, req *restoreRequest, start *metav1.Time, reason string) error {
 	completion := metav1.NewTime(c.now().UTC())
 	status := velerov1.RestoreStatus{
 		Phase:               velerov1.RestorePhaseFailed,
@@ -197,19 +277,13 @@ func (c *Controller) finishRestoreFailure(ctx context.Context, name string, star
 		FailureReason:       reason,
 		Errors:              1,
 	}
-	return c.setRestoreStatus(ctx, name, func(st *velerov1.RestoreStatus) { *st = status })
+	return req.setStatus(ctx, func(st *velerov1.RestoreStatus) { *st = status })
 }
 
-func (c *Controller) setRestoreFailedValidation(ctx context.Context, name, msg string) error {
-	return c.setRestoreStatus(ctx, name, func(st *velerov1.RestoreStatus) {
-		now := metav1.NewTime(c.now().UTC())
-		st.Phase = velerov1.RestorePhaseFailedValidation
-		st.ValidationErrors = append(st.ValidationErrors, msg)
-		st.FailureReason = msg
-		st.CompletionTimestamp = &now
-	})
-}
-
+// setRestoreStatus updates the status of a velero.io/v1 Restore.
+//
+// Like setBackupStatus, the upstream velero.io CRD has no status subresource,
+// so the whole object is updated instead of calling UpdateStatus.
 func (c *Controller) setRestoreStatus(ctx context.Context, name string, mutate func(*velerov1.RestoreStatus)) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		u, err := c.dyn.Resource(restoresGVR).Namespace(c.opts.Namespace).Get(ctx, name, metav1.GetOptions{})
@@ -229,7 +303,32 @@ func (c *Controller) setRestoreStatus(ctx context.Context, name string, mutate f
 			return err
 		}
 		u.Object["status"] = statusMap
-		_, err = c.dyn.Resource(restoresGVR).Namespace(c.opts.Namespace).UpdateStatus(ctx, u, metav1.UpdateOptions{})
+		_, err = c.dyn.Resource(restoresGVR).Namespace(c.opts.Namespace).Update(ctx, u, metav1.UpdateOptions{})
+		return err
+	})
+}
+
+// setMCRestoreStatus updates the status of a mc.velero.io/v1alpha1 Restore.
+func (c *Controller) setMCRestoreStatus(ctx context.Context, name string, mutate func(*velerov1.RestoreStatus)) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		u, err := c.dyn.Resource(mcRestoresGVR).Namespace(c.opts.Namespace).Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		r := &mcv1alpha1.Restore{}
+		if err := mcv1alpha1.FromUnstructuredMap(u.Object, r); err != nil {
+			return err
+		}
+		mutate(&r.Status.RestoreStatus)
+		statusMap, err := mcv1alpha1.ToUnstructuredMap(r.Status)
+		if err != nil {
+			return err
+		}
+		u.Object["status"] = statusMap
+		_, err = c.dyn.Resource(mcRestoresGVR).Namespace(c.opts.Namespace).UpdateStatus(ctx, u, metav1.UpdateOptions{})
 		return err
 	})
 }

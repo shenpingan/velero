@@ -22,11 +22,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/util/workqueue"
 
-	"github.com/velero-io/velero/pkg/multicluster/internal/testutil"
 	mcv1alpha1 "github.com/velero-io/velero/pkg/multicluster/apis/mc/v1alpha1"
 	"github.com/velero-io/velero/pkg/multicluster/cluster"
+	"github.com/velero-io/velero/pkg/multicluster/internal/testutil"
 	"github.com/velero-io/velero/pkg/multicluster/storage"
 )
 
@@ -35,6 +36,8 @@ var masterListKinds = map[schema.GroupVersionResource]string{
 	{Group: "velero.io", Version: "v1", Resource: "restores"}:                 "RestoreList",
 	{Group: "velero.io", Version: "v1", Resource: "backupstoragelocations"}:   "BackupStorageLocationList",
 	{Group: "mc.velero.io", Version: "v1alpha1", Resource: "managedclusters"}: "ManagedClusterList",
+	{Group: "mc.velero.io", Version: "v1alpha1", Resource: "backups"}:         "BackupList",
+	{Group: "mc.velero.io", Version: "v1alpha1", Resource: "restores"}:        "RestoreList",
 }
 
 func fixedNow() time.Time {
@@ -653,14 +656,14 @@ func TestEnqueueFiltering(t *testing.T) {
 	defer c.restoreQueue.ShutDown()
 
 	// Without the cluster annotation nothing is enqueued.
-	c.enqueue(c.backupQueue, backupObj("plain", "", nil, nil), false)
+	c.enqueue(c.backupQueue, backupObj("plain", "", nil, nil), true)
 	if c.backupQueue.Len() != 0 {
 		t.Fatalf("backup without annotation should not be enqueued, len=%d", c.backupQueue.Len())
 	}
 
 	// With the annotation the key is enqueued.
 	b := backupObj("b1", "dir-a", nil, nil)
-	c.enqueue(c.backupQueue, b, false)
+	c.enqueue(c.backupQueue, b, true)
 	if c.backupQueue.Len() != 1 {
 		t.Fatalf("annotated backup should be enqueued, len=%d", c.backupQueue.Len())
 	}
@@ -673,7 +676,7 @@ func TestEnqueueFiltering(t *testing.T) {
 	// Status-only updates are ignored to avoid reconcile loops.
 	updated := b.DeepCopy()
 	updated.Object["status"] = map[string]interface{}{"phase": "Completed"}
-	c.enqueueUpdate(c.backupQueue, b, updated, false)
+	c.enqueueUpdate(c.backupQueue, b, updated, true)
 	if c.backupQueue.Len() != 0 {
 		t.Errorf("status-only update should be ignored, len=%d", c.backupQueue.Len())
 	}
@@ -681,7 +684,7 @@ func TestEnqueueFiltering(t *testing.T) {
 	// Spec changes (generation bump) are enqueued.
 	specChanged := b.DeepCopy()
 	specChanged.SetGeneration(2)
-	c.enqueueUpdate(c.backupQueue, b, specChanged, false)
+	c.enqueueUpdate(c.backupQueue, b, specChanged, true)
 	if c.backupQueue.Len() != 1 {
 		t.Errorf("generation change should be enqueued, len=%d", c.backupQueue.Len())
 	}
@@ -690,7 +693,7 @@ func TestEnqueueFiltering(t *testing.T) {
 	mc := clusterObj("dir-a", "kubeconfig-a", "s3-main", "", false)
 	c.clusterQueue = workqueue.NewTypedRateLimitingQueueWithConfig(workqueue.DefaultTypedControllerRateLimiter[string](), workqueue.TypedRateLimitingQueueConfig[string]{Name: "test-clusters"})
 	defer c.clusterQueue.ShutDown()
-	c.enqueue(c.clusterQueue, mc, true)
+	c.enqueue(c.clusterQueue, mc, false)
 	if c.clusterQueue.Len() != 1 {
 		t.Errorf("managed cluster should be enqueued, len=%d", c.clusterQueue.Len())
 	}
@@ -789,5 +792,463 @@ func TestMultipleSubClustersSharedKubeconfig(t *testing.T) {
 		if _, err := store.Stat(ctx, storage.BackupMetadataKey(prefix, "backup-"+name)); err != nil {
 			t.Errorf("backup of %s not stored under its own directory %s: %v", name, prefix, err)
 		}
+	}
+}
+
+func mcBackupObj(name, clusterName string, spec map[string]interface{}) *unstructured.Unstructured {
+	s := map[string]interface{}{}
+	for k, v := range spec {
+		s[k] = v
+	}
+	if clusterName != "" {
+		s["cluster"] = clusterName
+	}
+	return &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "mc.velero.io/v1alpha1",
+		"kind":       "Backup",
+		"metadata":   map[string]interface{}{"name": name, "namespace": "velero"},
+		"spec":       s,
+	}}
+}
+
+func mcRestoreObj(name, clusterName string, spec map[string]interface{}) *unstructured.Unstructured {
+	s := map[string]interface{}{}
+	for k, v := range spec {
+		s[k] = v
+	}
+	if clusterName != "" {
+		s["cluster"] = clusterName
+	}
+	return &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "mc.velero.io/v1alpha1",
+		"kind":       "Restore",
+		"metadata":   map[string]interface{}{"name": name, "namespace": "velero"},
+		"spec":       s,
+	}}
+}
+
+func getMCBackupTyped(t *testing.T, c *Controller, name string) *mcv1alpha1.Backup {
+	t.Helper()
+	u, err := c.dyn.Resource(mcBackupsGVR).Namespace("velero").Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get mc.velero.io Backup %s: %v", name, err)
+	}
+	b := &mcv1alpha1.Backup{}
+	if err := mcv1alpha1.FromUnstructuredMap(u.Object, b); err != nil {
+		t.Fatalf("decode mc.velero.io Backup %s: %v", name, err)
+	}
+	return b
+}
+
+func getMCRestoreTyped(t *testing.T, c *Controller, name string) *mcv1alpha1.Restore {
+	t.Helper()
+	u, err := c.dyn.Resource(mcRestoresGVR).Namespace("velero").Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get mc.velero.io Restore %s: %v", name, err)
+	}
+	r := &mcv1alpha1.Restore{}
+	if err := mcv1alpha1.FromUnstructuredMap(u.Object, r); err != nil {
+		t.Fatalf("decode mc.velero.io Restore %s: %v", name, err)
+	}
+	return r
+}
+
+func TestMCBackupAndRestoreFlow(t *testing.T) {
+	ctx := context.Background()
+	source := testutil.NewFakeCluster(sourceClusterObjects()...)
+	dest := testutil.NewFakeCluster()
+	store := storage.NewMemoryStore()
+	remote := map[string]cluster.Client{"cluster-a": source, "cluster-b": dest}
+
+	masterObjs := []runtime.Object{
+		clusterObj("prod-a", "kubeconfig-a", "s3-main", "", false),
+		clusterObj("prod-b", "kubeconfig-b", "s3-main", "", false),
+		bslObj("s3-main", "velero", false),
+		mcBackupObj("mc-b1", "prod-a", map[string]interface{}{
+			"ttl": "24h0m0s",
+		}),
+		mcRestoreObj("mc-r1", "prod-b", map[string]interface{}{
+			"backupName":    "mc-b1",
+			"storagePrefix": "clusters/prod-a",
+		}),
+	}
+	kubeObjs := []runtime.Object{
+		masterSecret("kubeconfig-a", "kubeconfig", []byte("cluster-a")),
+		masterSecret("kubeconfig-b", "kubeconfig", []byte("cluster-b")),
+	}
+	c, _ := newTestController(t, masterObjs, kubeObjs, remote, store)
+
+	// --- mc.velero.io Backup mc-b1 on prod-a (cluster from spec.cluster) ---
+	if err := c.reconcileMCBackup(ctx, "velero/mc-b1"); err != nil {
+		t.Fatalf("reconcileMCBackup: %v", err)
+	}
+	b := getMCBackupTyped(t, c, "mc-b1")
+	if b.Status.Phase != velerov1.BackupPhaseCompleted {
+		t.Fatalf("backup phase = %q, failure=%q, validation=%v", b.Status.Phase, b.Status.FailureReason, b.Status.ValidationErrors)
+	}
+	if b.Status.FormatVersion != "1.1.0" || b.Status.Version != 1 {
+		t.Errorf("unexpected format version: %+v", b.Status)
+	}
+	if b.Status.Expiration == nil || !b.Status.Expiration.Time.Equal(fixedNow().Add(24*time.Hour)) {
+		t.Errorf("expiration = %v, want start+24h", b.Status.Expiration)
+	}
+	if b.Status.Progress == nil || b.Status.Progress.TotalItems == 0 || b.Status.Progress.TotalItems != b.Status.Progress.ItemsBackedUp {
+		t.Errorf("progress = %+v", b.Status.Progress)
+	}
+
+	prefix := "velero/clusters/prod-a"
+	for _, key := range []string{
+		storage.BackupTarballKey(prefix, "mc-b1"),
+		storage.BackupMetadataKey(prefix, "mc-b1"),
+		storage.BackupLogsKey(prefix, "mc-b1"),
+	} {
+		if _, err := store.Stat(ctx, key); err != nil {
+			t.Errorf("expected object %s in store: %v", key, err)
+		}
+	}
+
+	// velero-backup.json keeps the standard Velero format and records the cluster.
+	var metaBackup map[string]interface{}
+	if err := json.Unmarshal(readStoreObject(t, ctx, store, storage.BackupMetadataKey(prefix, "mc-b1")), &metaBackup); err != nil {
+		t.Fatalf("decode velero-backup.json: %v", err)
+	}
+	if metaBackup["apiVersion"] != "velero.io/v1" || metaBackup["kind"] != "Backup" {
+		t.Errorf("velero-backup.json type = %v/%v, want velero.io/v1 Backup", metaBackup["apiVersion"], metaBackup["kind"])
+	}
+	metaMap := metaBackup["metadata"].(map[string]interface{})
+	if metaMap["name"] != "mc-b1" {
+		t.Errorf("velero-backup.json metadata.name = %v", metaMap["name"])
+	}
+	ann, _ := metaMap["annotations"].(map[string]interface{})
+	if ann[mcv1alpha1.AnnotationCluster] != "prod-a" {
+		t.Errorf("velero-backup.json annotations = %v, want %s=prod-a", ann, mcv1alpha1.AnnotationCluster)
+	}
+	if statusMap := metaBackup["status"].(map[string]interface{}); statusMap["phase"] != "Completed" {
+		t.Errorf("velero-backup.json status.phase = %v", statusMap["phase"])
+	}
+
+	// --- mc.velero.io Restore mc-r1 into prod-b reading prod-a's directory ---
+	if err := c.reconcileMCRestore(ctx, "velero/mc-r1"); err != nil {
+		t.Fatalf("reconcileMCRestore: %v", err)
+	}
+	r := getMCRestoreTyped(t, c, "mc-r1")
+	if r.Status.Phase != velerov1.RestorePhaseCompleted {
+		t.Fatalf("restore phase = %q, failure=%q, validation=%v", r.Status.Phase, r.Status.FailureReason, r.Status.ValidationErrors)
+	}
+	if r.Status.Progress == nil || r.Status.Progress.ItemsRestored == 0 || r.Status.Progress.ItemsRestored != r.Status.Progress.TotalItems {
+		t.Errorf("restore progress = %+v", r.Status.Progress)
+	}
+
+	dyn := dest.Dynamic()
+	if _, err := dyn.Resource(schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}).
+		Namespace("default").Get(ctx, "web", metav1.GetOptions{}); err != nil {
+		t.Errorf("deployment not restored into prod-b: %v", err)
+	}
+	if _, err := dyn.Resource(schema.GroupVersionResource{Version: "v1", Resource: "persistentvolumeclaims"}).
+		Namespace("default").Get(ctx, "data", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("PVC must not be restored, got err=%v", err)
+	}
+	if _, err := store.Stat(ctx, storage.RestoreLogsKey(prefix, "mc-r1")); err != nil {
+		t.Errorf("expected restore logs under the source prefix: %v", err)
+	}
+}
+
+func TestMCBackupStorageOverrides(t *testing.T) {
+	ctx := context.Background()
+	source := testutil.NewFakeCluster(sourceClusterObjects()...)
+	store := storage.NewMemoryStore()
+	remote := map[string]cluster.Client{"cluster-a": source}
+
+	c, _ := newTestController(t, []runtime.Object{
+		clusterObj("dir-a", "kubeconfig-a", "", "", false),
+		bslObj("s3-default", "base", true),
+		bslObj("s3-other", "other", false),
+		// No spec.storageLocation -> default BSL "s3-default", default cluster prefix.
+		mcBackupObj("mc-default", "dir-a", nil),
+		// spec.storageLocation + spec.storagePrefix override BSL and directory.
+		mcBackupObj("mc-spec", "dir-a", map[string]interface{}{
+			"storageLocation": "s3-other",
+			"storagePrefix":   "teams/payments",
+		}),
+	}, []runtime.Object{masterSecret("kubeconfig-a", "kubeconfig", []byte("cluster-a"))}, remote, store)
+
+	for _, name := range []string{"mc-default", "mc-spec"} {
+		if err := c.reconcileMCBackup(ctx, "velero/"+name); err != nil {
+			t.Fatalf("reconcileMCBackup(%s): %v", name, err)
+		}
+		if b := getMCBackupTyped(t, c, name); b.Status.Phase != velerov1.BackupPhaseCompleted {
+			t.Fatalf("backup %s phase = %q failure=%q validation=%v", name, b.Status.Phase, b.Status.FailureReason, b.Status.ValidationErrors)
+		}
+	}
+	for _, key := range []string{
+		"base/clusters/dir-a/backups/mc-default/velero-backup.json",
+		"other/teams/payments/backups/mc-spec/velero-backup.json",
+	} {
+		if _, err := store.Stat(ctx, key); err != nil {
+			t.Errorf("expected backup metadata at %s: %v", key, err)
+		}
+	}
+}
+
+func TestMCBackupValidationFailures(t *testing.T) {
+	ctx := context.Background()
+	source := testutil.NewFakeCluster(sourceClusterObjects()...)
+	store := storage.NewMemoryStore()
+	remote := map[string]cluster.Client{"cluster-a": source}
+
+	tests := []struct {
+		name       string
+		backup     *unstructured.Unstructured
+		clusterObj *unstructured.Unstructured
+		wantSubstr string
+	}{
+		{
+			name:       "missing spec.cluster",
+			backup:     mcBackupObj("b1", "", nil),
+			clusterObj: clusterObj("dir-a", "kubeconfig-a", "s3-main", "", false),
+			wantSubstr: "spec.cluster is required",
+		},
+		{
+			name:       "missing managed cluster",
+			backup:     mcBackupObj("b1", "ghost", nil),
+			clusterObj: clusterObj("dir-a", "kubeconfig-a", "s3-main", "", false),
+			wantSubstr: "ManagedCluster \"ghost\" not found",
+		},
+		{
+			name:       "paused cluster",
+			backup:     mcBackupObj("b1", "dir-a", nil),
+			clusterObj: clusterObj("dir-a", "kubeconfig-a", "s3-main", "", true),
+			wantSubstr: "is paused",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newTestController(t, []runtime.Object{
+				tc.clusterObj,
+				bslObj("s3-main", "velero", false),
+				tc.backup,
+			}, []runtime.Object{masterSecret("kubeconfig-a", "kubeconfig", []byte("cluster-a"))}, remote, store)
+			if err := c.reconcileMCBackup(ctx, "velero/b1"); err != nil {
+				t.Fatalf("reconcileMCBackup: %v", err)
+			}
+			b := getMCBackupTyped(t, c, "b1")
+			if b.Status.Phase != velerov1.BackupPhaseFailedValidation {
+				t.Fatalf("phase = %q, want FailedValidation (validation=%v failure=%q)", b.Status.Phase, b.Status.ValidationErrors, b.Status.FailureReason)
+			}
+			if len(b.Status.ValidationErrors) == 0 || !strings.Contains(b.Status.ValidationErrors[0], tc.wantSubstr) {
+				t.Errorf("validation errors = %v, want substring %q", b.Status.ValidationErrors, tc.wantSubstr)
+			}
+		})
+	}
+}
+
+func TestMCRestoreValidationFailures(t *testing.T) {
+	ctx := context.Background()
+	dest := testutil.NewFakeCluster()
+	store := storage.NewMemoryStore()
+	remote := map[string]cluster.Client{"cluster-b": dest}
+
+	t.Run("missing spec.cluster", func(t *testing.T) {
+		c, _ := newTestController(t, []runtime.Object{
+			mcRestoreObj("r1", "", map[string]interface{}{"backupName": "b1"}),
+		}, nil, remote, store)
+		if err := c.reconcileMCRestore(ctx, "velero/r1"); err != nil {
+			t.Fatal(err)
+		}
+		r := getMCRestoreTyped(t, c, "r1")
+		if r.Status.Phase != velerov1.RestorePhaseFailedValidation || !strings.Contains(r.Status.FailureReason, "spec.cluster is required") {
+			t.Errorf("phase=%q failure=%q", r.Status.Phase, r.Status.FailureReason)
+		}
+	})
+
+	t.Run("missing backupName", func(t *testing.T) {
+		c, _ := newTestController(t, []runtime.Object{
+			clusterObj("dir-b", "kubeconfig-b", "s3-main", "", false),
+			bslObj("s3-main", "velero", false),
+			mcRestoreObj("r1", "dir-b", nil),
+		}, []runtime.Object{masterSecret("kubeconfig-b", "kubeconfig", []byte("cluster-b"))}, remote, store)
+		if err := c.reconcileMCRestore(ctx, "velero/r1"); err != nil {
+			t.Fatal(err)
+		}
+		r := getMCRestoreTyped(t, c, "r1")
+		if r.Status.Phase != velerov1.RestorePhaseFailedValidation || !strings.Contains(r.Status.FailureReason, "backupName") {
+			t.Errorf("phase=%q failure=%q", r.Status.Phase, r.Status.FailureReason)
+		}
+	})
+
+	t.Run("missing managed cluster", func(t *testing.T) {
+		c, _ := newTestController(t, []runtime.Object{
+			mcRestoreObj("r1", "ghost", map[string]interface{}{"backupName": "b1"}),
+		}, nil, remote, store)
+		if err := c.reconcileMCRestore(ctx, "velero/r1"); err != nil {
+			t.Fatal(err)
+		}
+		r := getMCRestoreTyped(t, c, "r1")
+		if r.Status.Phase != velerov1.RestorePhaseFailedValidation || !strings.Contains(r.Status.FailureReason, "ManagedCluster") {
+			t.Errorf("phase=%q failure=%q", r.Status.Phase, r.Status.FailureReason)
+		}
+	})
+}
+
+func TestVeleroAndMCBackupWithSameNameCoexist(t *testing.T) {
+	ctx := context.Background()
+	store := storage.NewMemoryStore()
+	remote := map[string]cluster.Client{
+		"cluster-a": testutil.NewFakeCluster(
+			testutil.Obj("v1", "Namespace", "", "default", nil),
+			testutil.Obj("v1", "ConfigMap", "default", "from-a", nil),
+		),
+		"cluster-b": testutil.NewFakeCluster(
+			testutil.Obj("v1", "Namespace", "", "default", nil),
+			testutil.Obj("v1", "ConfigMap", "default", "from-b", nil),
+		),
+	}
+	c, _ := newTestController(t, []runtime.Object{
+		clusterObj("prod-a", "kubeconfig-a", "s3-main", "", false),
+		clusterObj("prod-b", "kubeconfig-b", "s3-main", "", false),
+		bslObj("s3-main", "velero", false),
+		// Same metadata.name on both APIs, pointing at different clusters.
+		backupObj("shared", "prod-a", nil, nil),
+		mcBackupObj("shared", "prod-b", nil),
+	}, []runtime.Object{
+		masterSecret("kubeconfig-a", "kubeconfig", []byte("cluster-a")),
+		masterSecret("kubeconfig-b", "kubeconfig", []byte("cluster-b")),
+	}, remote, store)
+
+	if err := c.reconcileBackup(ctx, "velero/shared"); err != nil {
+		t.Fatalf("reconcileBackup: %v", err)
+	}
+	if err := c.reconcileMCBackup(ctx, "velero/shared"); err != nil {
+		t.Fatalf("reconcileMCBackup: %v", err)
+	}
+
+	if b := getBackupTyped(t, c, "shared"); b.Status.Phase != velerov1.BackupPhaseCompleted {
+		t.Fatalf("velero.io Backup phase = %q failure=%q", b.Status.Phase, b.Status.FailureReason)
+	}
+	if b := getMCBackupTyped(t, c, "shared"); b.Status.Phase != velerov1.BackupPhaseCompleted {
+		t.Fatalf("mc.velero.io Backup phase = %q failure=%q", b.Status.Phase, b.Status.FailureReason)
+	}
+
+	entriesA := tarEntryNames(t, readStoreObject(t, ctx, store, storage.BackupTarballKey("velero/clusters/prod-a", "shared")))
+	if !entriesA["resources/configmaps/namespaces/default/from-a.json"] || entriesA["resources/configmaps/namespaces/default/from-b.json"] {
+		t.Errorf("velero.io Backup archive entries = %v, want only from-a", entriesA)
+	}
+	entriesB := tarEntryNames(t, readStoreObject(t, ctx, store, storage.BackupTarballKey("velero/clusters/prod-b", "shared")))
+	if !entriesB["resources/configmaps/namespaces/default/from-b.json"] || entriesB["resources/configmaps/namespaces/default/from-a.json"] {
+		t.Errorf("mc.velero.io Backup archive entries = %v, want only from-b", entriesB)
+	}
+}
+
+func TestMCBackupEnqueuedWithoutAnnotation(t *testing.T) {
+	c := &Controller{
+		opts:          Options{Namespace: "velero"},
+		logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		mcBackupQueue: workqueue.NewTypedRateLimitingQueueWithConfig(workqueue.DefaultTypedControllerRateLimiter[string](), workqueue.TypedRateLimitingQueueConfig[string]{Name: "test-mc-backups"}),
+	}
+	defer c.mcBackupQueue.ShutDown()
+
+	// Native mc.velero.io Backups need no annotation: spec.cluster selects the cluster.
+	c.enqueue(c.mcBackupQueue, mcBackupObj("mc-b1", "prod-a", nil), false)
+	if c.mcBackupQueue.Len() != 1 {
+		t.Fatalf("mc.velero.io backup should be enqueued, len=%d", c.mcBackupQueue.Len())
+	}
+	key, _ := c.mcBackupQueue.Get()
+	if key != "velero/mc-b1" {
+		t.Errorf("queued key = %q, want velero/mc-b1", key)
+	}
+	c.mcBackupQueue.Done(key)
+
+	// Objects from another namespace are ignored.
+	other := mcBackupObj("mc-b2", "prod-a", nil)
+	other.SetNamespace("other")
+	c.enqueue(c.mcBackupQueue, other, false)
+	if c.mcBackupQueue.Len() != 0 {
+		t.Errorf("object from another namespace should not be enqueued, len=%d", c.mcBackupQueue.Len())
+	}
+}
+
+// TestStatusWritePathsMatchCRDSubresources simulates a real apiserver:
+//   - upstream velero.io CRDs have no status subresource (subresources: {}), so
+//     PUT .../status is rejected with 404; the controller must update the main
+//     resource instead.
+//   - mc.velero.io CRDs enable the status subresource, so UpdateStatus works.
+func TestStatusWritePathsMatchCRDSubresources(t *testing.T) {
+	ctx := context.Background()
+	source := testutil.NewFakeCluster(sourceClusterObjects()...)
+	dest := testutil.NewFakeCluster()
+	store := storage.NewMemoryStore()
+	remote := map[string]cluster.Client{"cluster-a": source, "cluster-b": dest}
+
+	c, fakeDyn := newTestController(t, []runtime.Object{
+		clusterObj("prod-a", "kubeconfig-a", "s3-main", "", false),
+		clusterObj("prod-b", "kubeconfig-b", "s3-main", "", false),
+		bslObj("s3-main", "velero", false),
+		backupObj("b1", "prod-a", nil, nil),
+		restoreObj("r1", "prod-b", map[string]interface{}{mcv1alpha1.AnnotationStoragePrefix: "clusters/prod-a"}, "b1"),
+		mcBackupObj("mc-b1", "prod-a", nil),
+		mcRestoreObj("mc-r1", "prod-b", map[string]interface{}{
+			"backupName":    "mc-b1",
+			"storagePrefix": "clusters/prod-a",
+		}),
+	}, []runtime.Object{
+		masterSecret("kubeconfig-a", "kubeconfig", []byte("cluster-a")),
+		masterSecret("kubeconfig-b", "kubeconfig", []byte("cluster-b")),
+	}, remote, store)
+
+	veleroStatusWrites := 0
+	mcStatusWrites := 0
+	fakeDyn.PrependReactor("*", "*", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "status" {
+			return false, nil, nil
+		}
+		switch action.GetResource().Group {
+		case "velero.io":
+			// Mirror apiextensions-apiserver: no status subresource -> 404.
+			veleroStatusWrites++
+			return true, nil, apierrors.NewNotFound(action.GetResource().GroupResource(), "status-subresource-disabled")
+		case "mc.velero.io":
+			mcStatusWrites++
+		}
+		return false, nil, nil
+	})
+
+	// velero.io compatibility path.
+	if err := c.reconcileBackup(ctx, "velero/b1"); err != nil {
+		t.Fatalf("reconcileBackup: %v", err)
+	}
+	if b := getBackupTyped(t, c, "b1"); b.Status.Phase != velerov1.BackupPhaseCompleted {
+		t.Fatalf("velero.io Backup phase = %q, failure=%q, validation=%v", b.Status.Phase, b.Status.FailureReason, b.Status.ValidationErrors)
+	}
+	if err := c.reconcileRestore(ctx, "velero/r1"); err != nil {
+		t.Fatalf("reconcileRestore: %v", err)
+	}
+	if r := getRestoreTyped(t, c, "r1"); r.Status.Phase != velerov1.RestorePhaseCompleted {
+		t.Fatalf("velero.io Restore phase = %q, failure=%q, validation=%v", r.Status.Phase, r.Status.FailureReason, r.Status.ValidationErrors)
+	}
+
+	// mc.velero.io native path.
+	if err := c.reconcileMCBackup(ctx, "velero/mc-b1"); err != nil {
+		t.Fatalf("reconcileMCBackup: %v", err)
+	}
+	if b := getMCBackupTyped(t, c, "mc-b1"); b.Status.Phase != velerov1.BackupPhaseCompleted {
+		t.Fatalf("mc.velero.io Backup phase = %q, failure=%q, validation=%v", b.Status.Phase, b.Status.FailureReason, b.Status.ValidationErrors)
+	}
+	if err := c.reconcileMCRestore(ctx, "velero/mc-r1"); err != nil {
+		t.Fatalf("reconcileMCRestore: %v", err)
+	}
+	if r := getMCRestoreTyped(t, c, "mc-r1"); r.Status.Phase != velerov1.RestorePhaseCompleted {
+		t.Fatalf("mc.velero.io Restore phase = %q, failure=%q, validation=%v", r.Status.Phase, r.Status.FailureReason, r.Status.ValidationErrors)
+	}
+
+	if veleroStatusWrites != 0 {
+		t.Errorf("velero.io status subresource was used %d times, want 0 (must update the main resource)", veleroStatusWrites)
+	}
+	if mcStatusWrites == 0 {
+		t.Error("mc.velero.io status subresource was never used, want UpdateStatus on the status subresource")
+	}
+
+	// Writing the status must not touch spec or metadata.
+	if b := getBackupTyped(t, c, "b1"); b.Spec.TTL.Duration != 0 || b.Name != "b1" {
+		t.Errorf("velero.io Backup spec/metadata changed unexpectedly: name=%q ttl=%v", b.Name, b.Spec.TTL.Duration)
 	}
 }
