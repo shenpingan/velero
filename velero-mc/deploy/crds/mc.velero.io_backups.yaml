@@ -69,6 +69,27 @@ spec:
               BackupSpec defines the desired state of a mc.velero.io Backup: the target
               ManagedCluster, an optional directory override and the standard Velero
               backup options.
+            x-kubernetes-validations:
+            - rule: "self.cluster == oldSelf.cluster"
+              message: "Create a new Backup to change cluster."
+            - rule: "has(self.storageLocation) == has(oldSelf.storageLocation) && (!has(self.storageLocation) || self.storageLocation == oldSelf.storageLocation)"
+              message: "Create a new Backup to change storageLocation."
+            - rule: "has(self.storagePrefix) == has(oldSelf.storagePrefix) && (!has(self.storagePrefix) || self.storagePrefix == oldSelf.storagePrefix)"
+              message: "Create a new Backup to change storagePrefix."
+            - rule: "has(self.includeClusterResources) == has(oldSelf.includeClusterResources) && (!has(self.includeClusterResources) || self.includeClusterResources == oldSelf.includeClusterResources)"
+              message: "Create a new Backup to change includeClusterResources."
+            - rule: "has(self.includedNamespaces) == has(oldSelf.includedNamespaces) && (!has(self.includedNamespaces) || self.includedNamespaces == oldSelf.includedNamespaces)"
+              message: "Create a new Backup to change includedNamespaces."
+            - rule: "has(self.excludedNamespaces) == has(oldSelf.excludedNamespaces) && (!has(self.excludedNamespaces) || self.excludedNamespaces == oldSelf.excludedNamespaces)"
+              message: "Create a new Backup to change excludedNamespaces."
+            - rule: "has(self.includedResources) == has(oldSelf.includedResources) && (!has(self.includedResources) || self.includedResources == oldSelf.includedResources)"
+              message: "Create a new Backup to change includedResources."
+            - rule: "has(self.excludedResources) == has(oldSelf.excludedResources) && (!has(self.excludedResources) || self.excludedResources == oldSelf.excludedResources)"
+              message: "Create a new Backup to change excludedResources."
+            - rule: "has(self.labelSelector) == has(oldSelf.labelSelector) && (!has(self.labelSelector) || self.labelSelector == oldSelf.labelSelector)"
+              message: "Create a new Backup to change labelSelector."
+            - rule: "has(self.orLabelSelectors) == has(oldSelf.orLabelSelectors) && (!has(self.orLabelSelectors) || self.orLabelSelectors == oldSelf.orLabelSelectors)"
+              message: "Create a new Backup to change orLabelSelectors."
             properties:
               cluster:
                 description: |-

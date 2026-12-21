@@ -25,10 +25,10 @@ rules:
   verbs: ["get", "update", "patch"]
 # Native mc.velero.io Backup/Restore requests.
 - apiGroups: ["mc.velero.io"]
-  resources: ["backups", "restores"]
+  resources: ["backups", "restores", "schedules"]
   verbs: ["get", "list", "watch"]
 - apiGroups: ["mc.velero.io"]
-  resources: ["backups/status", "restores/status"]
+  resources: ["backups/status", "restores/status", "schedules/status"]
   verbs: ["get", "update", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -53,7 +53,19 @@ metadata:
 rules:
 - apiGroups: [""]
   resources: ["secrets"]
-  verbs: ["get", "list", "watch"]
+  verbs: ["get"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["create"]
+- apiGroups: ["mc.velero.io"]
+  resources: ["backups", "restores"]
+  verbs: ["update"]
+- apiGroups: ["mc.velero.io"]
+  resources: ["backups"]
+  verbs: ["create"]
+- apiGroups: ["mc.velero.io", "velero.io"]
+  resources: ["backups"]
+  verbs: ["delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

@@ -380,7 +380,7 @@ func TestBackupAndRestoreLogs(t *testing.T) {
 		rawMCRestore("r1", "prod-b", "b1", "clusters/prod-a", map[string]interface{}{"phase": "Completed"}),
 	}, store)
 
-	if err := ta.run("backup", "logs", "b1"); err != nil {
+	if err := ta.run("backup", "logs", "b1", "--direct-s3"); err != nil {
 		t.Fatalf("backup logs: %v", err)
 	}
 	if ta.out.String() != "backup log line\n" {
@@ -388,7 +388,7 @@ func TestBackupAndRestoreLogs(t *testing.T) {
 	}
 
 	ta.resetBuffers()
-	if err := ta.run("restore", "logs", "r1"); err != nil {
+	if err := ta.run("restore", "logs", "r1", "--direct-s3"); err != nil {
 		t.Fatalf("restore logs: %v", err)
 	}
 	if ta.out.String() != "restore log line\n" {
@@ -441,7 +441,7 @@ func TestWaitForBackupTransitions(t *testing.T) {
 		_, _ = ta.dyn.Resource(mcBackupsGVR).Namespace("velero").UpdateStatus(ctx, u, metav1.UpdateOptions{})
 	}()
 
-	if err := ta.app.waitForBackup(ctx, "b-wait", 3*time.Second); err != nil {
+	if err := ta.app.waitRequest(ctx, "Backup", apiMC, "b-wait", "", 3*time.Second); err != nil {
 		t.Fatalf("waitForBackup: %v", err)
 	}
 	if !strings.Contains(ta.errO.String(), "phase: Completed") {
@@ -456,10 +456,10 @@ func TestWaitForBackupFailureAndTimeout(t *testing.T) {
 		rawMCBackup("b-new", "prod-a", map[string]interface{}{"phase": "New"}),
 	}, storage.NewMemoryStore())
 
-	if err := ta.app.waitForBackup(ctx, "b-fail", time.Second); err == nil || !strings.Contains(err.Error(), "boom") {
+	if err := ta.app.waitRequest(ctx, "Backup", apiMC, "b-fail", "", time.Second); err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Errorf("waitForBackup(Failed) error = %v, want failure reason", err)
 	}
-	if err := ta.app.waitForBackup(ctx, "b-new", 50*time.Millisecond); err == nil || !strings.Contains(err.Error(), "timed out") {
+	if err := ta.app.waitRequest(ctx, "Backup", apiMC, "b-new", "", 50*time.Millisecond); err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Errorf("waitForBackup(timeout) error = %v, want timeout", err)
 	}
 }

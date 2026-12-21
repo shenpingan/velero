@@ -1,0 +1,13 @@
+apiVersion: mc.velero.io/v1alpha1
+kind: Schedule
+metadata:
+  name: daily-a
+  namespace: velero
+spec:
+  schedule: "0 2 * * *"
+  timezone: Asia/Shanghai
+  template:
+    cluster: prod-a
+    ttl: 720h
+    includedNamespaces: [app]
+    includeClusterResources: false

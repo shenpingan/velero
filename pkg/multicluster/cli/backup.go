@@ -4,14 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
-	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
 	velerov1 "github.com/velero-io/velero/pkg/apis/velero/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
@@ -22,6 +19,7 @@ import (
 // backupView is the API-agnostic view of a backup request used by the read
 // commands (get, describe, logs, delete).
 type backupView struct {
+	Object          *unstructured.Unstructured
 	API             string // apiMC or apiVelero
 	Name            string
 	Namespace       string
@@ -33,18 +31,9 @@ type backupView struct {
 	Created         metav1.Time
 }
 
-func isBackupTerminal(phase velerov1.BackupPhase) bool {
-	switch phase {
-	case velerov1.BackupPhaseCompleted, velerov1.BackupPhasePartiallyFailed,
-		velerov1.BackupPhaseFailed, velerov1.BackupPhaseFailedValidation:
-		return true
-	}
-	return false
-}
-
 func backupViewFromUnstructured(u *unstructured.Unstructured, api string) (*backupView, error) {
 	v := &backupView{
-		API:       api,
+		Object: u, API: api,
 		Name:      u.GetName(),
 		Namespace: u.GetNamespace(),
 		Created:   u.GetCreationTimestamp(),
@@ -72,92 +61,38 @@ func backupViewFromUnstructured(u *unstructured.Unstructured, api string) (*back
 	return v, nil
 }
 
-// getBackup looks a Backup up by name in mc.velero.io first, then velero.io.
 func (a *App) getBackup(ctx context.Context, name string) (*backupView, error) {
-	u, err := a.dyn.Resource(mcBackupsGVR).Namespace(a.Namespace).Get(ctx, name, metav1.GetOptions{})
-	if err == nil {
-		return backupViewFromUnstructured(u, apiMC)
-	}
-	if !apierrors.IsNotFound(err) {
-		return nil, fmt.Errorf("get mc.velero.io Backup %q: %w", name, err)
-	}
-
-	u, err = a.dyn.Resource(backupsGVR).Namespace(a.Namespace).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("Backup %q not found in namespace %q", name, a.Namespace)
-		}
-		return nil, fmt.Errorf("get velero.io Backup %q: %w", name, err)
-	}
-	v, err := backupViewFromUnstructured(u, apiVelero)
+	u, err := mcv1alpha1.Lookup(ctx, a.dyn, a.Namespace, "backups", name, a.api)
 	if err != nil {
 		return nil, err
 	}
-	if v.Cluster == "" {
-		return nil, fmt.Errorf("Backup %q is a velero.io/v1 object without the %s annotation and is not managed by velero-mc", name, mcv1alpha1.AnnotationCluster)
-	}
-	return v, nil
-}
-
-// listBackups lists both mc.velero.io Backups and velero.io Backups that carry
-// the mc.velero.io/cluster annotation.
-func (a *App) listBackups(ctx context.Context) ([]*backupView, error) {
-	var views []*backupView
-
-	mcList, err := a.dyn.Resource(mcBackupsGVR).Namespace(a.Namespace).List(ctx, metav1.ListOptions{})
-	if err != nil && !apierrors.IsNotFound(err) {
-		return nil, fmt.Errorf("list mc.velero.io Backups: %w", err)
-	}
-	if mcList != nil {
-		for i := range mcList.Items {
-			v, err := backupViewFromUnstructured(&mcList.Items[i], apiMC)
-			if err != nil {
-				return nil, err
-			}
-			views = append(views, v)
-		}
-	}
-
-	v1List, err := a.dyn.Resource(backupsGVR).Namespace(a.Namespace).List(ctx, metav1.ListOptions{})
-	if err != nil && !apierrors.IsNotFound(err) {
-		return nil, fmt.Errorf("list velero.io Backups: %w", err)
-	}
-	if v1List != nil {
-		for i := range v1List.Items {
-			v, err := backupViewFromUnstructured(&v1List.Items[i], apiVelero)
-			if err != nil {
-				return nil, err
-			}
-			if v.Cluster == "" {
-				// Plain velero.io Backup, not managed by velero-mc.
-				continue
-			}
-			views = append(views, v)
-		}
-	}
-
-	sort.Slice(views, func(i, j int) bool {
-		if views[i].Name != views[j].Name {
-			return views[i].Name < views[j].Name
-		}
-		return views[i].API < views[j].API
-	})
-	return views, nil
+	return backupViewFromUnstructured(u, u.GroupVersionKind().Group)
 }
 
 func (a *App) newBackupCommand() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:     "backup",
-		Aliases: []string{"backups"},
-		Short:   "Create and manage multi-cluster backups",
+	cmd := group("backup", "Create and manage multi-cluster backups")
+	cmd.PersistentFlags().StringVar(&a.api, "api", "", "Select mc.velero.io or velero.io")
+	cmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		if a.api != "" && a.api != apiMC && a.api != apiVelero {
+			return fmt.Errorf("%w: invalid --api", errUsage)
+		}
+		return nil
 	}
-	cmd.AddCommand(
-		a.newBackupCreateCommand(),
-		a.newBackupGetCommand(),
-		a.newBackupDescribeCommand(),
-		a.newBackupLogsCommand(),
-		a.newBackupDeleteCommand(),
-	)
+	table := func(items []*unstructured.Unstructured) error {
+		var rows []*backupView
+		for _, u := range items {
+			row, err := backupViewFromUnstructured(u, u.GroupVersionKind().Group)
+			if err != nil {
+				return err
+			}
+			rows = append(rows, row)
+		}
+		a.printBackupTable(rows)
+		return nil
+	}
+	logs := a.newBackupLogsCommand()
+	logs.Flags().BoolVar(&a.direct, "direct-s3", false, "Read legacy logs directly from S3")
+	cmd.AddCommand(a.newBackupCreateCommand(), a.queryCommand("backup", false, table), a.queryCommand("backup", true, table), a.updateCommand("backup"), a.newBackupDescribeCommand(), logs, a.deleteCommand("backup"))
 	return cmd
 }
 
@@ -253,7 +188,11 @@ func (a *App) runBackupCreate(ctx context.Context, o *backupCreateOptions) error
 		return err
 	}
 
-	if o.veleroAPI {
+	var created *unstructured.Unstructured
+	if o.veleroAPI && a.api == apiMC {
+		return fmt.Errorf("%w: conflicting API flags", errUsage)
+	}
+	if o.veleroAPI || a.api == apiVelero {
 		obj := &velerov1.Backup{
 			TypeMeta: metav1.TypeMeta{APIVersion: velerov1.SchemeGroupVersion.String(), Kind: "Backup"},
 			ObjectMeta: metav1.ObjectMeta{
@@ -267,7 +206,7 @@ func (a *App) runBackupCreate(ctx context.Context, o *backupCreateOptions) error
 		if err != nil {
 			return err
 		}
-		if _, err := a.dyn.Resource(backupsGVR).Namespace(a.Namespace).Create(ctx, u, metav1.CreateOptions{}); err != nil {
+		if created, err = a.dyn.Resource(backupsGVR).Namespace(a.Namespace).Create(ctx, u, metav1.CreateOptions{}); err != nil {
 			return fmt.Errorf("create velero.io/v1 Backup %q: %w", o.name, err)
 		}
 		fmt.Fprintf(a.Out, "Backup %q created (api velero.io/v1, cluster %s)\n", o.name, o.cluster)
@@ -285,92 +224,16 @@ func (a *App) runBackupCreate(ctx context.Context, o *backupCreateOptions) error
 		if err != nil {
 			return err
 		}
-		if _, err := a.dyn.Resource(mcBackupsGVR).Namespace(a.Namespace).Create(ctx, u, metav1.CreateOptions{}); err != nil {
+		if created, err = a.dyn.Resource(mcBackupsGVR).Namespace(a.Namespace).Create(ctx, u, metav1.CreateOptions{}); err != nil {
 			return fmt.Errorf("create mc.velero.io Backup %q: %w", o.name, err)
 		}
 		fmt.Fprintf(a.Out, "Backup %q created (api mc.velero.io/v1alpha1, cluster %s)\n", o.name, o.cluster)
 	}
 
 	if o.wait {
-		return a.waitForBackup(ctx, o.name, o.timeout)
+		return a.waitRequest(ctx, "Backup", created.GroupVersionKind().Group, o.name, created.GetUID(), o.timeout)
 	}
 	return nil
-}
-
-func (a *App) waitForBackup(ctx context.Context, name string, timeout time.Duration) error {
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
-	last := ""
-	for {
-		v, err := a.getBackup(ctx, name)
-		if err != nil {
-			if ctx.Err() != nil {
-				return fmt.Errorf("timed out waiting for Backup %q", name)
-			}
-			return err
-		}
-		phase := phaseOrNew(string(v.Status.Phase))
-		if phase != last {
-			fmt.Fprintf(a.ErrOut, "Backup %q phase: %s\n", name, phase)
-			last = phase
-		}
-		if isBackupTerminal(v.Status.Phase) {
-			switch v.Status.Phase {
-			case velerov1.BackupPhaseCompleted:
-				return nil
-			case velerov1.BackupPhasePartiallyFailed:
-				fmt.Fprintf(a.ErrOut, "warning: Backup %q finished PartiallyFailed (errors=%d, see logs)\n", name, v.Status.Errors)
-				return nil
-			default:
-				reason := v.Status.FailureReason
-				if reason == "" && len(v.Status.ValidationErrors) > 0 {
-					reason = strings.Join(v.Status.ValidationErrors, "; ")
-				}
-				if reason == "" {
-					reason = "no failure reason recorded"
-				}
-				return fmt.Errorf("Backup %q %s: %s", name, v.Status.Phase, reason)
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("timed out waiting for Backup %q (last phase %q)", name, phase)
-		case <-time.After(a.waitInterval):
-		}
-	}
-}
-
-func (a *App) newBackupGetCommand() *cobra.Command {
-	return &cobra.Command{
-		Use:   "get [NAME]",
-		Short: "List backups (mc.velero.io and annotated velero.io)",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := a.ensureClients(); err != nil {
-				return err
-			}
-			ctx := cmd.Context()
-			var views []*backupView
-			if len(args) == 1 {
-				v, err := a.getBackup(ctx, args[0])
-				if err != nil {
-					return err
-				}
-				views = []*backupView{v}
-			} else {
-				var err error
-				views, err = a.listBackups(ctx)
-				if err != nil {
-					return err
-				}
-			}
-			a.printBackupTable(views)
-			return nil
-		},
-	}
 }
 
 func (a *App) printBackupTable(views []*backupView) {
@@ -410,6 +273,13 @@ func (a *App) describeBackup(v *backupView) {
 	fmt.Fprintf(w, "Namespace:\t%s\n", v.Namespace)
 	fmt.Fprintf(w, "API:\t%s\n", fullAPIVersion(v.API))
 	fmt.Fprintf(w, "Cluster:\t%s\n", v.Cluster)
+	if ref, err := mcv1alpha1.ArchiveOf(v.Object); err == nil && ref.Location != "" {
+		fmt.Fprintf(w, "SourceCluster:\t%s\n", ref.Cluster)
+		fmt.Fprintf(w, "ArchiveLocation:\t%s\n", ref.Location)
+		if ref.ObjectKey != "" {
+			fmt.Fprintf(w, "Archive:\ts3://%s/%s\n", ref.Bucket, ref.ObjectKey)
+		}
+	}
 	if v.StoragePrefix != "" {
 		fmt.Fprintf(w, "StoragePrefix:\t%s\n", v.StoragePrefix)
 	}
@@ -444,7 +314,7 @@ func (a *App) describeBackup(v *backupView) {
 func (a *App) newBackupLogsCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "logs NAME",
-		Short: "Print the backup log from object storage",
+		Short: "Print the backup log from the master",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := a.ensureClients(); err != nil {
@@ -461,6 +331,12 @@ func (a *App) newBackupLogsCommand() *cobra.Command {
 }
 
 func (a *App) streamBackupLogs(ctx context.Context, v *backupView) error {
+	if !a.direct {
+		return a.readMasterLogs(ctx, v.Object)
+	}
+	if v.Object.GetAnnotations()[mcv1alpha1.ArchiveAnnotation] != "" {
+		return errors.New("--direct-s3 only supports legacy logs")
+	}
 	mc, err := a.getManagedCluster(ctx, v.Cluster)
 	if err != nil {
 		return err
@@ -483,34 +359,4 @@ func (a *App) streamBackupLogs(ctx context.Context, v *backupView) error {
 	}
 	key := storage.BackupLogsKey(prefix, v.Name)
 	return streamGzipObject(ctx, store, key, a.Out)
-}
-
-func (a *App) newBackupDeleteCommand() *cobra.Command {
-	var confirm bool
-	cmd := &cobra.Command{
-		Use:   "delete NAME",
-		Short: "Delete a backup request (object storage data is kept)",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := a.ensureClients(); err != nil {
-				return err
-			}
-			ctx := cmd.Context()
-			v, err := a.getBackup(ctx, args[0])
-			if err != nil {
-				return err
-			}
-			if !confirm {
-				return fmt.Errorf("refusing to delete Backup %q without --confirm", v.Name)
-			}
-			gvr := gvrForAPI(v.API, mcBackupsGVR, backupsGVR)
-			if err := a.dyn.Resource(gvr).Namespace(a.Namespace).Delete(ctx, v.Name, metav1.DeleteOptions{}); err != nil {
-				return fmt.Errorf("delete Backup %q: %w", v.Name, err)
-			}
-			fmt.Fprintf(a.Out, "Backup %q deleted (api %s). Objects already written to object storage are kept.\n", v.Name, fullAPIVersion(v.API))
-			return nil
-		},
-	}
-	cmd.Flags().BoolVar(&confirm, "confirm", false, "Confirm deletion of the backup request.")
-	return cmd
 }

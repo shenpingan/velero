@@ -15,7 +15,7 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - description: Target ManagedCluster (spec.cluster)
+    - description: Destination (defaults to backup source)
       jsonPath: .spec.cluster
       name: Cluster
       type: string
@@ -69,18 +69,20 @@ spec:
               RestoreSpec defines the desired state of a mc.velero.io Restore: the target
               ManagedCluster, an optional directory override and the standard Velero
               restore options.
+            x-kubernetes-validations:
+            - rule: "self == oldSelf"
+              message: "Create a new Restore to change its source, destination or filters."
             properties:
               cluster:
                 description: |-
                   Name of the ManagedCluster (in the controller namespace) that is
-                  restored into.
+                  restored into. Defaults to the source recorded in the backup.
                 minLength: 1
                 type: string
               storagePrefix:
                 description: |-
-                  Optional directory override (a path under the BackupStorageLocation
-                  prefix, e.g. "clusters/prod-a") the backup is read from, used for
-                  cross-cluster restores. Defaults to the target cluster's directory.
+                  Source directory for legacy backups without a pinned location,
+                  relative to the BackupStorageLocation prefix.
                 type: string
               allowExistingVolumeMismatch:
                 description: |-
@@ -552,8 +554,6 @@ spec:
                     type: boolean
                 type: object
             type: object
-            required:
-            - cluster
           status:
             description: RestoreStatus captures the current status of a Velero restore
             properties:

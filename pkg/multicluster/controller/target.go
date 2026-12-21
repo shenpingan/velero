@@ -38,6 +38,9 @@ func isValidationError(err error) bool {
 // explicitName (annotation / backup.spec.storageLocation) > ManagedCluster default > BSL with spec.default=true.
 func (c *Controller) resolveBSL(ctx context.Context, explicitName string, mc *mcv1alpha1.ManagedCluster) (*velerov1.BackupStorageLocation, error) {
 	name := explicitName
+	if name == "" && mc == nil {
+		return nil, newValidationError("missing storage location in archive reference")
+	}
 	if name == "" {
 		name = mc.Spec.StorageLocation
 	}

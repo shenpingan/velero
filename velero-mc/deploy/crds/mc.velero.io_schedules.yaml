@@ -1,0 +1,88 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: schedules.mc.velero.io
+spec:
+  group: mc.velero.io
+  scope: Namespaced
+  names:
+    kind: Schedule
+    listKind: ScheduleList
+    plural: schedules
+    singular: schedule
+    shortNames: [mcsched]
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    subresources:
+      status: {}
+    additionalPrinterColumns:
+    - name: Cluster
+      type: string
+      jsonPath: .spec.template.cluster
+    - name: Cron
+      type: string
+      jsonPath: .spec.schedule
+    - name: Phase
+      type: string
+      jsonPath: .status.phase
+    - name: Next
+      type: date
+      jsonPath: .status.nextRun
+    schema:
+      openAPIV3Schema:
+        type: object
+        required: [spec]
+        properties:
+          spec:
+            type: object
+            required: [schedule, template]
+            properties:
+              schedule:
+                type: string
+                minLength: 1
+              timezone:
+                type: string
+                default: UTC
+              paused:
+                type: boolean
+                default: false
+              template:
+                type: object
+                required: [cluster]
+                properties:
+                  cluster:
+                    type: string
+                    minLength: 1
+                  storageLocation:
+                    type: string
+                  storagePrefix:
+                    type: string
+                  ttl:
+                    type: string
+                  includedNamespaces:
+                    type: array
+                    items: {type: string}
+                  excludedNamespaces:
+                    type: array
+                    items: {type: string}
+                  includedResources:
+                    type: array
+                    items: {type: string}
+                  excludedResources:
+                    type: array
+                    items: {type: string}
+                  includeClusterResources:
+                    type: boolean
+                  labelSelector:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+          status:
+            type: object
+            properties:
+              phase: {type: string}
+              message: {type: string}
+              observedGeneration: {type: integer, format: int64}
+              lastBackup: {type: string, format: date-time}
+              nextRun: {type: string, format: date-time}

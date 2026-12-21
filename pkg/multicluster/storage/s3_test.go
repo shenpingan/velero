@@ -55,10 +55,20 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		f.mu.Lock()
+		if _, ok := f.objects[key]; ok && r.Header.Get("If-None-Match") == "*" {
+			f.mu.Unlock()
+			writeS3Error(w, http.StatusPreconditionFailed, "PreconditionFailed")
+			return
+		}
 		f.objects[key] = data
 		f.mu.Unlock()
 		w.Header().Set("ETag", `"fake-etag"`)
 		w.WriteHeader(http.StatusOK)
+	case http.MethodDelete:
+		f.mu.Lock()
+		delete(f.objects, key)
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
 	case http.MethodHead, http.MethodGet:
 		f.mu.RLock()
 		data, ok := f.objects[key]
@@ -157,6 +167,19 @@ func TestS3StoreWithFakeS3(t *testing.T) {
 		t.Fatalf("Get content = %q, %v", got, err)
 	}
 
+	marker := "runs/item/backups/name/velero-backup.json"
+	if err := store.Create(ctx, marker, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Create(ctx, marker, []byte("second")); err == nil {
+		t.Fatal("conditional create overwrote a committed marker")
+	}
+	if err := store.Delete(ctx, marker); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Stat(ctx, marker); !errors.Is(err, ErrObjectNotFound) {
+		t.Fatalf("marker survived deletion: %v", err)
+	}
 	if _, err := store.Get(ctx, "missing/key"); !errors.Is(err, ErrObjectNotFound) {
 		t.Errorf("Get missing key error = %v, want ErrObjectNotFound", err)
 	}

@@ -10,6 +10,7 @@
 package cli
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -27,7 +28,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -55,6 +56,8 @@ const (
 // App holds the dependencies of the CLI. Clients are created lazily from the
 // kubeconfig flags; tests may inject dyn/kube/storeFactory directly.
 type App struct {
+	api         string
+	direct      bool
 	Kubeconfig  string
 	KubeContext string
 	Namespace   string
@@ -88,20 +91,23 @@ func (a *App) Command() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "velero-mcctl",
 		Short: "Command line client for velero-mc multi-cluster backups and restores",
-		Long: `velero-mcctl creates and inspects velero-mc Backup/Restore requests.
+		Long: `velero-mcctl manages multi-cluster backups, restores and schedules on the master.
 
 By default create commands write native mc.velero.io/v1alpha1 resources
 (spec.cluster selects the target ManagedCluster). Pass --velero-api to create a
 velero.io/v1 resource annotated with mc.velero.io/cluster instead.
 
-get, describe, logs and delete work on both APIs transparently.`,
+Use --api to distinguish requests with the same name. Logs are read from the master.`,
 		SilenceUsage: true,
 	}
+	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return fmt.Errorf("%w: %v", errUsage, err) })
 	cmd.PersistentFlags().StringVar(&a.Kubeconfig, "kubeconfig", "", "Path to the master cluster kubeconfig. Defaults to in-cluster config, then $KUBECONFIG / ~/.kube/config.")
 	cmd.PersistentFlags().StringVar(&a.KubeContext, "context", "", "Kubeconfig context to use.")
 	cmd.PersistentFlags().StringVar(&a.Namespace, "namespace", a.Namespace, "Namespace on the master cluster holding ManagedClusters, BackupStorageLocations and Backup/Restore objects.")
 
 	cmd.AddCommand(
+		a.newScheduleCommand(),
+		a.newClusterCommand(),
 		a.newBackupCommand(),
 		a.newRestoreCommand(),
 		a.newVersionCommand(),
@@ -128,6 +134,14 @@ func Execute() int {
 	cmd := app.Command()
 	cmd.SetContext(ctx)
 	if err := cmd.Execute(); err != nil {
+		switch {
+		case errors.Is(err, errPartial):
+			return 3
+		case errors.Is(err, context.DeadlineExceeded):
+			return 4
+		case errors.Is(err, errUsage), strings.Contains(err.Error(), "unknown command"), strings.Contains(err.Error(), "arg(s)"):
+			return 2
+		}
 		return 1
 	}
 	return 0
@@ -345,13 +359,6 @@ func formatTime(t *metav1.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
-func gvrForAPI(api string, mcGVR, veleroGVR schema.GroupVersionResource) schema.GroupVersionResource {
-	if api == apiMC {
-		return mcGVR
-	}
-	return veleroGVR
-}
-
 // fullAPIVersion returns the full apiVersion for an API label.
 func fullAPIVersion(api string) string {
 	if api == apiMC {
@@ -389,4 +396,79 @@ func streamGzipObject(ctx context.Context, store storage.ObjectStore, key string
 		return fmt.Errorf("read %s: %w", key, err)
 	}
 	return nil
+}
+
+func (a *App) waitRequest(ctx context.Context, kind, api, name string, id types.UID, timeout time.Duration) error {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	last := ""
+	for {
+		obj, err := mcv1alpha1.Lookup(ctx, a.dyn, a.Namespace, strings.ToLower(kind)+"s", name, api)
+		if ctx.Err() != nil {
+			return waitError(ctx, kind, name)
+		}
+		if err != nil {
+			return err
+		}
+		if obj.GetUID() != id {
+			return fmt.Errorf("%s %q was replaced during wait", kind, name)
+		}
+		phase, _, _ := unstructured.NestedString(obj.Object, "status", "phase")
+		phase = phaseOrNew(phase)
+		if last != phase {
+			fmt.Fprintf(a.ErrOut, "%s %q phase: %s\n", kind, name, phase)
+			last = phase
+		}
+		switch phase {
+		case "Completed":
+			return nil
+		case "PartiallyFailed":
+			return errPartial
+		case "Failed", "FailedValidation":
+			reason, _, _ := unstructured.NestedString(obj.Object, "status", "failureReason")
+			if reason == "" {
+				msgs, _, _ := unstructured.NestedStringSlice(obj.Object, "status", "validationErrors")
+				reason = strings.Join(msgs, "; ")
+			}
+			return fmt.Errorf("%s %q %s: %s", kind, name, phase, reason)
+		}
+		select {
+		case <-ctx.Done():
+			return waitError(ctx, kind, name)
+		case <-time.After(a.waitInterval):
+		}
+	}
+}
+func waitError(ctx context.Context, kind, name string) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("timed out waiting for %s %q: %w", kind, name, ctx.Err())
+	}
+	return ctx.Err()
+}
+
+func (a *App) readMasterLogs(ctx context.Context, u *unstructured.Unstructured) error {
+	for i := 0; ; i++ {
+		cm, err := a.kube.CoreV1().ConfigMaps(a.Namespace).Get(ctx, fmt.Sprintf("mc-log-%s-%d", u.GetUID(), i), metav1.GetOptions{})
+		if err != nil {
+			if u.GetAnnotations()[mcv1alpha1.ArchiveAnnotation] == "" {
+				return fmt.Errorf("get master log (for older jobs use --direct-s3): %w", err)
+			}
+			return fmt.Errorf("get master log for %q: %w", u.GetName(), err)
+		}
+		zr, err := gzip.NewReader(bytes.NewReader(cm.BinaryData["log.gz"]))
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(a.Out, zr)
+		zr.Close()
+		if err != nil {
+			return err
+		}
+		if cm.Data["next"] == "" {
+			return nil
+		}
+	}
 }

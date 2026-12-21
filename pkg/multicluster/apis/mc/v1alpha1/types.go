@@ -10,13 +10,12 @@ package v1alpha1
 import (
 	"encoding/json"
 
+	velerov1 "github.com/velero-io/velero/pkg/apis/velero/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sjson "k8s.io/apimachinery/pkg/util/json"
-
-	velerov1 "github.com/velero-io/velero/pkg/apis/velero/v1"
 )
 
 const (
@@ -187,14 +186,11 @@ type Restore struct {
 // RestoreSpec defines the desired state of a mc.velero.io Restore.
 type RestoreSpec struct {
 	// Cluster is the name of the ManagedCluster (in the controller namespace)
-	// that is restored into.
-	Cluster string `json:"cluster"`
+	// that is restored into. Defaults to the source recorded in the backup.
+	Cluster string `json:"cluster,omitempty"`
 
-	// StoragePrefix overrides the cluster directory (a path under the
-	// BackupStorageLocation prefix) that the backup is read from. It is used
-	// for cross-cluster restores, e.g. "clusters/prod-a" to restore a prod-a
-	// backup into another cluster. If empty, the target cluster's directory is
-	// used.
+	// StoragePrefix selects the source directory of a legacy backup. New
+	// backups retain the original location even during cross-cluster restores.
 	StoragePrefix string `json:"storagePrefix,omitempty"`
 
 	// RestoreSpec holds the standard Velero restore options (backupName,

@@ -8,8 +8,7 @@ metadata:
   name: prod-a-restore-20261220
   namespace: velero
 spec:
-  # 必填：恢复目标子集群（控制器命名空间下 ManagedCluster 的 metadata.name）。
-  cluster: prod-a
+  # 省略 cluster，默认恢复到备份的源集群。
   # 必填：要恢复的备份名称。
   backupName: prod-a-daily-20261220
   # none（默认）：保留已存在对象；update：替换已存在对象。

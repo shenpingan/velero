@@ -1,0 +1,11 @@
+# 从当前计划最近一次成功且未过期的备份恢复到原集群。
+apiVersion: mc.velero.io/v1alpha1
+kind: Restore
+metadata:
+  name: recover-a
+  namespace: velero
+spec:
+  scheduleName: daily-a
+  includedNamespaces: [app]
+  includeClusterResources: false
+  existingResourcePolicy: none

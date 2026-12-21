@@ -1,0 +1,21 @@
+# Optional operator role. Bind explicitly to trusted backup operators only.
+# Keep the controller in a dedicated namespace. Operators can request writes to
+# registered clusters, but do not need the kubeconfig or S3 credential Secrets.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: velero-mc-operator
+  namespace: velero
+rules:
+- apiGroups: ["mc.velero.io"]
+  resources: ["backups", "restores", "schedules"]
+  verbs: ["create", "get", "list", "update", "delete"]
+- apiGroups: ["mc.velero.io"]
+  resources: ["managedclusters"]
+  verbs: ["get", "list"]
+- apiGroups: ["velero.io"]
+  resources: ["backups", "restores", "backupstoragelocations"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get"]

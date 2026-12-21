@@ -29,6 +29,8 @@ func main() {
 		workers              int
 		clusterCheckInterval time.Duration
 		resyncPeriod         time.Duration
+		gcInterval           time.Duration
+		syncArchives         bool
 		logLevel             string
 		showVersion          bool
 	)
@@ -39,6 +41,8 @@ func main() {
 	flag.DurationVar(&resyncPeriod, "resync-period", 10*time.Minute, "Informer resync period.")
 	flag.StringVar(&logLevel, "log-level", "info", "Log level: debug, info, warn or error.")
 	flag.BoolVar(&showVersion, "version", false, "Print version and exit.")
+	flag.DurationVar(&gcInterval, "gc-interval", 0, "Collect expired UID-bound backups at this interval (0 disables cleanup)")
+	flag.BoolVar(&syncArchives, "sync-on-start", false, "Rebuild missing backup records from S3 on startup")
 	flag.Parse()
 
 	if showVersion {
@@ -62,7 +66,7 @@ func main() {
 		Namespace:            namespace,
 		Workers:              workers,
 		ClusterCheckInterval: clusterCheckInterval,
-		ResyncPeriod:         resyncPeriod,
+		ResyncPeriod:         resyncPeriod, GCInterval: gcInterval, SyncOnStart: syncArchives,
 	}, logger)
 	if err != nil {
 		logger.Error("cannot create controller", "error", err)

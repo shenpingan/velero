@@ -273,7 +273,7 @@ func buildPlan(items []Item, spec *velerov1.RestoreSpec, labelFilter *backup.Lab
 	plan := make([]Item, 0, len(items))
 	for _, item := range items {
 		rt := backup.ResourceType{GVR: item.GVR, Kind: item.Kind, Namespaced: item.Namespaced}
-		if backup.IsForcedExcluded(rt) {
+		if backup.IsForcedExcluded(rt) || derivedWorkload(item) {
 			continue
 		}
 		if matcher.Excluded(rt) {
@@ -530,4 +530,26 @@ func toStringSet(list []string) map[string]bool {
 		out[v] = true
 	}
 	return out
+}
+
+// A workload controller recreates its own children. Replaying completed Jobs can
+// repeat externally visible work, even when their parent no longer exists.
+func derivedWorkload(item Item) bool {
+	switch item.GroupResource {
+	case "jobs.batch":
+		if done, _, _ := unstructured.NestedString(item.Object.Object, "status", "completionTime"); done != "" {
+			return true
+		}
+		conditions, _, _ := unstructured.NestedSlice(item.Object.Object, "status", "conditions")
+		for _, raw := range conditions {
+			cond, _ := raw.(map[string]any)
+			if cond["status"] == "True" && (cond["type"] == "Complete" || cond["type"] == "Failed") {
+				return true
+			}
+		}
+	case "pods", "replicasets.apps":
+	default:
+		return false
+	}
+	return metav1.GetControllerOf(item.Object) != nil
 }

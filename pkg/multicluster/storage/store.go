@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 )
 
@@ -59,4 +60,31 @@ func (m *MemoryStore) Keys() []string {
 		keys = append(keys, k)
 	}
 	return keys
+}
+
+func (m *MemoryStore) Create(_ context.Context, key string, data []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.objects[key]; ok {
+		return fmt.Errorf("%s is already committed", key)
+	}
+	m.objects[key] = bytes.Clone(data)
+	return nil
+}
+
+func (m *MemoryStore) List(_ context.Context, prefix string) ([]string, error) {
+	var keys []string
+	for _, k := range m.Keys() {
+		if strings.HasPrefix(k, prefix) {
+			keys = append(keys, k)
+		}
+	}
+	return keys, nil
+}
+
+func (m *MemoryStore) Delete(_ context.Context, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.objects, key)
+	return nil
 }

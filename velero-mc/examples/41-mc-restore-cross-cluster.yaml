@@ -4,8 +4,7 @@
 #   - 使用 06-shared-kubeconfig.yaml 一次注册 prod-a / prod-b（共用一份 kubeconfig），或
 #   - 参考 05/10 为 prod-b 单独创建 kubeconfig Secret 与 ManagedCluster。
 #
-# 默认情况下 Restore 从目标集群自己的目录（<prefix>/clusters/prod-b/...）读取备份。
-# spec.storagePrefix 指定从 prod-a 的目录读取备份。
+# 控制器从备份记录读取原始存储位置。
 apiVersion: mc.velero.io/v1alpha1
 kind: Restore
 metadata:
@@ -13,8 +12,6 @@ metadata:
   namespace: velero
 spec:
   cluster: prod-b
-  # 从 prod-a 的目录读取备份。
-  storagePrefix: clusters/prod-a
   backupName: prod-a-daily-20261220
   namespaceMapping:
     app: app

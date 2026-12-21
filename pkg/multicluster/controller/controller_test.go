@@ -525,7 +525,7 @@ func TestTerminalBackupIsNotRerun(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Mark completed backup with a distinctive value, then reconcile again.
-	if err := c.setBackupStatus(ctx, "b-done", func(st *velerov1.BackupStatus) {
+	if err := c.setBackupStatus(ctx, "b-done", "", func(st *velerov1.BackupStatus) {
 		st.Phase = velerov1.BackupPhaseCompleted
 		st.FailureReason = "sentinel"
 	}); err != nil {

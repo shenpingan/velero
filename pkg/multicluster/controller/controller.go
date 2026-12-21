@@ -49,6 +49,8 @@ type Options struct {
 	ClusterCheckInterval time.Duration
 	// ResyncPeriod is the informer resync period.
 	ResyncPeriod time.Duration
+	GCInterval   time.Duration
+	SyncOnStart  bool
 }
 
 // RemoteClientFactory builds a sub cluster client from kubeconfig bytes and an
@@ -60,8 +62,9 @@ type StoreFactory func(ctx context.Context, bsl *velerov1.BackupStorageLocation)
 
 // Controller reconciles ManagedCluster, Backup and Restore objects on the master cluster.
 type Controller struct {
-	opts   Options
-	logger *slog.Logger
+	archiveMu sync.RWMutex
+	opts      Options
+	logger    *slog.Logger
 
 	dyn  dynamic.Interface
 	kube kubernetes.Interface
@@ -299,6 +302,11 @@ func (c *Controller) Run(ctx context.Context) error {
 		wg.Wait()
 	}()
 
+	if c.opts.SyncOnStart {
+		if err := c.syncArchives(ctx); err != nil {
+			return fmt.Errorf("sync archives: %w", err)
+		}
+	}
 	c.factory.Start(ctx.Done())
 	syncs := c.factory.WaitForCacheSync(ctx.Done())
 	for gvr, ok := range syncs {
@@ -308,6 +316,10 @@ func (c *Controller) Run(ctx context.Context) error {
 	}
 	c.logger.Info("informer caches synced", "namespace", c.opts.Namespace)
 
+	wg.Go(func() { c.runSchedules(ctx) })
+	if c.opts.GCInterval > 0 {
+		wg.Go(func() { c.runGC(ctx) })
+	}
 	for i := 0; i < c.opts.Workers; i++ {
 		wg.Add(5)
 		go func() {

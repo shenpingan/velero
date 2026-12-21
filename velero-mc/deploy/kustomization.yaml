@@ -3,10 +3,12 @@ kind: Kustomization
 resources:
 - namespace.yaml
 - crds/mc.velero.io_managedclusters.yaml
+- crds/mc.velero.io_schedules.yaml
 - crds/mc.velero.io_backups.yaml
 - crds/mc.velero.io_restores.yaml
 - crds/velero.io_backups.yaml
 - crds/velero.io_restores.yaml
 - crds/velero.io_backupstoragelocations.yaml
 - rbac.yaml
+- cli-role.yaml
 - deployment.yaml

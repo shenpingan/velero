@@ -3,13 +3,17 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"time"
 
+	"github.com/google/uuid"
 	velerov1 "github.com/velero-io/velero/pkg/apis/velero/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
 
@@ -33,6 +37,7 @@ func isBackupTerminal(phase velerov1.BackupPhase) bool {
 // a native mc.velero.io/v1alpha1 Backup (target cluster in spec.cluster) or
 // from a velero.io/v1 Backup annotated with mc.velero.io/cluster.
 type backupRequest struct {
+	object      *unstructured.Unstructured
 	name        string
 	clusterName string
 	// storageLocation is a request-level BSL override (annotation). When empty
@@ -74,11 +79,15 @@ func (c *Controller) reconcileBackup(ctx context.Context, key string) error {
 		// Not managed by velero-mc.
 		return nil
 	}
-	if isBackupTerminal(b.Status.Phase) {
+	if u.GetDeletionTimestamp() != nil {
 		return nil
+	}
+	if isBackupTerminal(b.Status.Phase) {
+		return c.reconcileRetention(ctx, u)
 	}
 
 	return c.executeBackup(ctx, &backupRequest{
+		object:          u,
 		name:            name,
 		clusterName:     clusterName,
 		storageLocation: b.Annotations[mcv1alpha1.AnnotationStorageLocation],
@@ -86,7 +95,7 @@ func (c *Controller) reconcileBackup(ctx context.Context, key string) error {
 		spec:            &b.Spec,
 		metadataBase:    b,
 		setStatus: func(ctx context.Context, mutate func(*velerov1.BackupStatus)) error {
-			return c.setBackupStatus(ctx, name, mutate)
+			return c.setBackupStatus(ctx, name, u.GetUID(), mutate)
 		},
 		clusterHint: fmt.Sprintf("set annotation %s on the Backup", mcv1alpha1.AnnotationCluster),
 	})
@@ -111,18 +120,22 @@ func (c *Controller) reconcileMCBackup(ctx context.Context, key string) error {
 	if err := mcv1alpha1.FromUnstructuredMap(u.Object, b); err != nil {
 		return fmt.Errorf("decode mc.velero.io Backup %s/%s: %w", namespace, name, err)
 	}
-	if isBackupTerminal(b.Status.Phase) {
+	if u.GetDeletionTimestamp() != nil {
 		return nil
+	}
+	if isBackupTerminal(b.Status.Phase) {
+		return c.reconcileRetention(ctx, u)
 	}
 
 	return c.executeBackup(ctx, &backupRequest{
+		object:        u,
 		name:          name,
 		clusterName:   b.Spec.Cluster,
 		storagePrefix: b.Spec.StoragePrefix,
 		spec:          &b.Spec.BackupSpec,
 		metadataBase:  mcBackupMetadata(b),
 		setStatus: func(ctx context.Context, mutate func(*velerov1.BackupStatus)) error {
-			return c.setMCBackupStatus(ctx, name, mutate)
+			return c.setMCBackupStatus(ctx, name, u.GetUID(), mutate)
 		},
 		clusterHint: "set spec.cluster on the Backup",
 	})
@@ -139,6 +152,7 @@ func mcBackupMetadata(b *mcv1alpha1.Backup) *velerov1.Backup {
 		},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        b.Name,
+			UID:         b.UID,
 			Namespace:   b.Namespace,
 			Labels:      b.Labels,
 			Annotations: b.Annotations,
@@ -167,40 +181,110 @@ func (c *Controller) executeBackup(ctx context.Context, req *backupRequest) erro
 		return failValidation(err.Error())
 	}
 
-	mc, err := c.getManagedCluster(ctx, clusterName)
+	ref, err := mcv1alpha1.ArchiveOf(req.object)
 	if err != nil {
+		return failValidation(err.Error())
+	}
+	imported := req.object.GetAnnotations()[mcv1alpha1.ImportedAnnotation] == "true"
+	var mc *mcv1alpha1.ManagedCluster
+	if imported && ref.Name == "" {
+		return failValidation("imported archive reference missing")
+	}
+	location := req.storageLocation
+	if location == "" {
+		location = req.spec.StorageLocation
+	}
+	if ref.Name != "" {
+		location = ref.Location
+	} else {
+		mc, err = c.getManagedCluster(ctx, clusterName)
 		if apierrors.IsNotFound(err) {
 			return failValidation(fmt.Sprintf("ManagedCluster %q not found in namespace %q (%s)", clusterName, c.opts.Namespace, req.clusterHint))
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		if mc.Spec.Paused {
+			return failValidation(fmt.Sprintf("ManagedCluster %q is paused", clusterName))
+		}
 	}
-	if mc.Spec.Paused {
-		return failValidation(fmt.Sprintf("ManagedCluster %q is paused", clusterName))
-	}
-
-	explicitLocation := req.storageLocation
-	if explicitLocation == "" {
-		explicitLocation = req.spec.StorageLocation
-	}
-	bsl, err := c.resolveBSL(ctx, explicitLocation, mc)
+	bsl, err := c.resolveBSL(ctx, location, mc)
 	if err != nil {
 		if isValidationError(err) {
 			return failValidation(err.Error())
 		}
 		return err
 	}
-	prefix, err := storagePrefixForCluster(bsl, clusterName, mc, req.storagePrefix)
-	if err != nil {
+	if ref.Name == "" {
+		if readOnly(bsl) {
+			return failValidation("backup storage location is ReadOnly")
+		}
+		base, err := storagePrefixForCluster(bsl, clusterName, mc, req.storagePrefix)
+		if err != nil {
+			return failValidation(err.Error())
+		}
+		ref = makeRef(bsl, base, clusterName, name)
+		ref.UID = req.object.GetUID()
+		ref.API = req.object.GroupVersionKind().Group
+	}
+	if !imported && (ref.Name != name || ref.UID != req.object.GetUID() || ref.Cluster != clusterName || ref.API != req.object.GroupVersionKind().Group) {
+		return failValidation("backup identity changed")
+	}
+	if err := checkLocation(bsl, ref); err != nil {
 		return failValidation(err.Error())
 	}
-
 	store, err := c.storeFactory(ctx, bsl)
 	if err != nil {
 		return failValidation(fmt.Sprintf("storage location %q is not usable: %v", bsl.Name, err))
 	}
+	committed, _, err := loadManifest(ctx, store, ref)
+	if err == nil {
+		return c.publishCommit(ctx, req, committed)
+	}
+	if !errors.Is(err, storage.ErrObjectNotFound) {
+		return fmt.Errorf("check committed backup: %w", err)
+	}
+	if imported || ref.ObjectKey != "" {
+		return failValidation("committed manifest is missing")
+	}
+	if readOnly(bsl) {
+		return failValidation("backup storage location is ReadOnly")
+	}
+	if mc == nil {
+		// A retry must check for an existing commit even if the source is offline.
+		mc, err = c.getManagedCluster(ctx, clusterName)
+		if err != nil {
+			return err
+		}
+		if mc.Spec.Paused {
+			return failValidation(fmt.Sprintf("ManagedCluster %q is paused", clusterName))
+		}
+	}
 	remoteClient, err := c.getManagedClusterClient(ctx, mc)
 	if err != nil {
 		return failValidation(err.Error())
+	}
+	if ref.UID != "" {
+		id, err := clusterIdentity(ctx, remoteClient)
+		if err != nil {
+			return failValidation(err.Error())
+		}
+		if ref.ClusterUID != "" && ref.ClusterUID != id {
+			return failValidation("cluster identity changed")
+		}
+		ref.ClusterUID = id
+	}
+	if err := c.bind(ctx, req.object, ref, "", ""); err != nil {
+		if isValidationError(err) {
+			return failValidation(err.Error())
+		}
+		return err
+	}
+	prefix := archivePrefix(ref)
+	attempt := ""
+	if ref.UID != "" {
+		attempt = uuid.NewString()
+		prefix = storage.JoinPrefix(prefix, attempt)
 	}
 
 	// Transition to InProgress.
@@ -237,6 +321,10 @@ func (c *Controller) executeBackup(ctx context.Context, req *backupRequest) erro
 	defer os.Remove(res.ArchivePath)
 
 	// 1. Upload the backup archive.
+	digest, err := fileChecksum(res.ArchivePath)
+	if err != nil {
+		return err
+	}
 	tarballKey := storage.BackupTarballKey(prefix, name)
 	if err := c.uploadFile(ctx, store, tarballKey, res.ArchivePath, "application/gzip"); err != nil {
 		if ctx.Err() != nil {
@@ -252,6 +340,7 @@ func (c *Controller) executeBackup(ctx context.Context, req *backupRequest) erro
 	// 2. Upload the log file (best effort).
 	warnings := append([]string(nil), res.Warnings...)
 	logsKey := storage.BackupLogsKey(prefix, name)
+	c.publishLogs(ctx, req.object, res.Log.String())
 	logData, gzErr := gzipBytes([]byte(res.Log.String()))
 	if gzErr != nil {
 		warnings = append(warnings, fmt.Sprintf("compress backup logs: %v", gzErr))
@@ -288,28 +377,42 @@ func (c *Controller) executeBackup(ctx context.Context, req *backupRequest) erro
 	if metadataBackup.Annotations == nil {
 		metadataBackup.Annotations = map[string]string{}
 	}
-	if metadataBackup.Annotations[mcv1alpha1.AnnotationCluster] == "" {
-		metadataBackup.Annotations[mcv1alpha1.AnnotationCluster] = clusterName
+	metadataBackup.Annotations[mcv1alpha1.AnnotationCluster] = clusterName
+	metadataBackup.Annotations[digestKey] = digest
+	ref.ObjectKey, ref.SHA256 = tarballKey, digest
+	rawRef, err := json.Marshal(ref)
+	if err != nil {
+		return err
 	}
+	metadataBackup.Annotations[mcv1alpha1.ArchiveAnnotation] = string(rawRef)
+	metadataBackup.Annotations[attemptKey] = attempt
 	metadataBackup.Status = finalStatus
 	metadataBytes, err := json.Marshal(metadataBackup)
 	if err != nil {
 		return c.finishBackupFailure(ctx, req, start, &expiration, completionTime,
 			fmt.Sprintf("marshal backup metadata: %v", err))
 	}
-	metadataKey := storage.BackupMetadataKey(prefix, name)
-	if err := c.putBytes(ctx, store, metadataKey, metadataBytes, "application/json"); err != nil {
+	metadataKey := storage.BackupMetadataKey(archivePrefix(ref), name)
+	if err := store.Create(ctx, metadataKey, metadataBytes); err != nil {
+		// A lost response may already have committed our manifest. Retry from
+		// the durable marker instead of replacing a successful snapshot.
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		logger.Error("upload backup metadata failed", "key", metadataKey, "error", err)
-		res.Log.Errorf("Upload backup metadata to %s failed: %v", metadataKey, err)
-		return c.finishBackupFailure(ctx, req, start, &expiration, c.now().UTC(),
-			fmt.Sprintf("upload backup metadata: %v", err))
+		pending := ref
+		pending.ObjectKey, pending.SHA256 = "", ""
+		existing, _, checkErr := loadManifest(ctx, store, pending)
+		if checkErr == nil {
+			return c.publishCommit(ctx, req, existing)
+		}
+		if errors.Is(checkErr, storage.ErrObjectNotFound) {
+			return c.finishBackupFailure(ctx, req, start, &expiration, c.now().UTC(), fmt.Sprintf("commit backup %s: %v", name, err))
+		}
+		return fmt.Errorf("check backup after commit error %v: %w", err, checkErr)
 	}
 
 	// 4. Publish the final status on the master Backup object.
-	if err := req.setStatus(ctx, func(st *velerov1.BackupStatus) { *st = finalStatus }); err != nil {
+	if err := c.publishCommit(ctx, req, metadataBackup); err != nil {
 		return err
 	}
 	logger.Info("backup finished",
@@ -347,13 +450,13 @@ func (c *Controller) finishBackupFailure(ctx context.Context, req *backupRequest
 // apiserver; the whole object is updated instead, like Velero's own
 // controllers do. Updating the full object also replaces status exactly (a
 // JSON merge patch would keep stale fields from the previous status).
-func (c *Controller) setBackupStatus(ctx context.Context, name string, mutate func(*velerov1.BackupStatus)) error {
+func (c *Controller) setBackupStatus(ctx context.Context, name string, uid types.UID, mutate func(*velerov1.BackupStatus)) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		u, err := c.dyn.Resource(backupsGVR).Namespace(c.opts.Namespace).Get(ctx, name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
 		if err != nil {
+			return err
+		}
+		if err := checkIdentity(u, uid); err != nil {
 			return err
 		}
 		b := &velerov1.Backup{}
@@ -372,13 +475,13 @@ func (c *Controller) setBackupStatus(ctx context.Context, name string, mutate fu
 }
 
 // setMCBackupStatus updates the status of a mc.velero.io/v1alpha1 Backup.
-func (c *Controller) setMCBackupStatus(ctx context.Context, name string, mutate func(*velerov1.BackupStatus)) error {
+func (c *Controller) setMCBackupStatus(ctx context.Context, name string, uid types.UID, mutate func(*velerov1.BackupStatus)) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		u, err := c.dyn.Resource(mcBackupsGVR).Namespace(c.opts.Namespace).Get(ctx, name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
 		if err != nil {
+			return err
+		}
+		if err := checkIdentity(u, uid); err != nil {
 			return err
 		}
 		b := &mcv1alpha1.Backup{}
