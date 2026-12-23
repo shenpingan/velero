@@ -1,0 +1,21 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../../../deploy
+- ../storage
+- connection.yaml
+- schedule.yaml
+images:
+- name: velero-mc
+  newName: localhost/velero-mc
+  newTag: "239d39c"
+patches:
+- target:
+    group: apps
+    version: v1
+    kind: Deployment
+    name: velero-mc
+  patch: |-
+    - op: replace
+      path: /spec/template/spec/containers/0/imagePullPolicy
+      value: Never

@@ -1,0 +1,106 @@
+# Only the master uses this local-path volume. It is not a backup source.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mc-s3-data
+  namespace: velero
+spec:
+  storageClassName: standard
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mc-s3
+  namespace: velero
+spec:
+  selector:
+    app: mc-s3
+  ports:
+  - name: s3
+    port: 8333
+    targetPort: s3
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mc-s3
+  namespace: velero
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: mc-s3
+  template:
+    metadata:
+      labels:
+        app: mc-s3
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: seaweedfs
+        image: chrislusf/seaweedfs:4.17
+        imagePullPolicy: Never
+        workingDir: /data
+        command: ["/usr/bin/weed"]
+        args:
+        - server
+        - -dir=/data
+        - -ip=127.0.0.1
+        - -ip.bind=127.0.0.1
+        - -master.volumeSizeLimitMB=128
+        - -volume.max=12
+        - -filer
+        - -s3
+        - -s3.ip.bind=0.0.0.0
+        - -s3.port=8333
+        - -s3.config=/config/s3.json
+        env:
+        - name: HOME
+          value: /tmp
+        ports:
+        - name: s3
+          containerPort: 8333
+        readinessProbe:
+          tcpSocket:
+            port: s3
+          periodSeconds: 3
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests:
+            cpu: 50m
+            memory: 96Mi
+          limits:
+            cpu: "1"
+            memory: 512Mi
+        volumeMounts:
+        - name: data
+          mountPath: /data
+        - name: auth
+          mountPath: /config
+          readOnly: true
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: mc-s3-data
+      - name: auth
+        secret:
+          secretName: mc-s3-credentials
+          items:
+          - key: s3.json
+            path: s3.json

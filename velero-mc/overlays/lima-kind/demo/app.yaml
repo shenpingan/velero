@@ -1,0 +1,96 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mc-page
+  namespace: mc-demo
+  labels:
+    velero-demo: sandbox-2
+data:
+  index.html: |
+    restored-by-velero-mc-239d39c
+  nginx.conf: |
+    pid /tmp/nginx.pid;
+    error_log stderr;
+    events {}
+    http {
+      access_log /dev/stdout;
+      client_body_temp_path /tmp/client;
+      proxy_temp_path /tmp/proxy;
+      fastcgi_temp_path /tmp/fastcgi;
+      uwsgi_temp_path /tmp/uwsgi;
+      scgi_temp_path /tmp/scgi;
+      server {
+        listen 8080;
+        root /demo;
+        location = / { try_files /index.html =404; }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mc-web
+  namespace: mc-demo
+  labels:
+    velero-demo: sandbox-2
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mc-web
+  template:
+    metadata:
+      labels:
+        app: mc-web
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: web
+        image: docker.io/library/nginx@sha256:de707b1306d43065f013aa76e07e2730dc380dd813e45cfd4d36a3cd54fc195d
+        imagePullPolicy: IfNotPresent
+        command: ["nginx", "-c", "/demo/nginx.conf", "-g", "daemon off;"]
+        securityContext:
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests: {cpu: 5m, memory: 8Mi}
+          limits: {cpu: 100m, memory: 48Mi}
+        ports:
+        - containerPort: 8080
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 8080
+          periodSeconds: 2
+        volumeMounts:
+        - {name: page, mountPath: /demo, readOnly: true}
+        - {name: temp, mountPath: /tmp}
+      volumes:
+      - name: page
+        configMap:
+          name: mc-page
+      - name: temp
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mc-web
+  namespace: mc-demo
+  labels:
+    velero-demo: sandbox-2
+spec:
+  selector:
+    app: mc-web
+  ports:
+  - name: http
+    port: 80
+    targetPort: 8080

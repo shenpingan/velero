@@ -1,0 +1,18 @@
+apiVersion: mc.velero.io/v1alpha1
+kind: Schedule
+metadata:
+  name: sandbox-2-daily
+  namespace: velero
+spec:
+  schedule: "0 2 * * *"
+  timezone: Asia/Shanghai
+  template:
+    cluster: sandbox-2
+    storageLocation: sandbox-s3
+    ttl: 168h
+    includedNamespaces: [mc-demo]
+    includedResources: [namespaces, configmaps, services, deployments.apps]
+    includeClusterResources: false
+    labelSelector:
+      matchLabels:
+        velero-demo: sandbox-2

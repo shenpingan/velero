@@ -1,0 +1,30 @@
+apiVersion: velero.io/v1
+kind: BackupStorageLocation
+metadata:
+  name: sandbox-s3
+  namespace: velero
+spec:
+  default: true
+  provider: aws
+  accessMode: ReadWrite
+  objectStorage:
+    bucket: k8s-backups
+    prefix: velero
+  credential:
+    name: mc-s3-credentials
+    key: cloud
+  config:
+    region: us-east-1
+    s3Url: http://mc-s3.velero.svc:8333
+    s3ForcePathStyle: "true"
+---
+apiVersion: mc.velero.io/v1alpha1
+kind: ManagedCluster
+metadata:
+  name: sandbox-2
+  namespace: velero
+spec:
+  kubeconfigSecretRef:
+    name: mc-sandbox-2
+    key: kubeconfig
+  storageLocation: sandbox-s3
